@@ -1,6 +1,6 @@
 "use strict";
 
-const API_VERSION = "assessment-2";
+const API_VERSION = "assessment-3";
 const ruleLabels = {E1: "Глубина", E2: "Наклон", E3: "Подъём таза", E4: "Выпрямление"};
 const ruleStyles = {"норма": "ok", "предупреждение": "warning", "ошибка": "error"};
 
@@ -61,7 +61,8 @@ function prepareVoice() {
 function playNextVoiceHint() {
   if (!voiceToggle.checked || voiceSource || !voiceBuffers || voiceContext.state !== "running") return;
   while (voiceQueue.length) {
-    const buffer = voiceBuffers.get(voiceQueue.shift());
+    const hint = voiceQueue.shift();
+    const buffer = voiceBuffers.get(hint.code);
     if (!buffer) continue;
     const source = voiceContext.createBufferSource();
     source.buffer = buffer;
@@ -75,6 +76,18 @@ function playNextVoiceHint() {
     };
     try {
       source.start();
+      if (!hint.feedback.voiced) {
+        hint.feedback.voiced = true;
+        const now = performance.now();
+        api("voice-start", {
+          headers: {"X-Session": hint.key, "Content-Type": "application/json"},
+          body: JSON.stringify({
+            attempt: hint.attempt, rule: hint.code,
+            frame_to_voice_ms: Math.round(now - hint.feedback.capturedAt),
+            queue_ms: Math.round(now - hint.queuedAt),
+          }),
+        }).catch(() => {});
+      }
       return;
     } catch {
       voiceSource = null;
@@ -274,7 +287,7 @@ async function finish(run, message = "", showReport = true) {
   if (receivedReport && !message) openReport();
 }
 
-function drawAssessment(frame) {
+function drawAssessment(frame, pending = null) {
   visible("calibrationPanel", !frame.ready);
   visible("assessmentPanel", frame.ready);
   if (!frame.ready) {
@@ -285,7 +298,7 @@ function drawAssessment(frame) {
       : "Встаньте боком в полный рост и стойте спокойно.";
     return;
   }
-  const last = frame.assessment;
+  const last = pending ?? frame.assessment;
   $("assessmentTitle").textContent = last
     ? [last.rep === null ? last.category : `Повторение № ${last.rep}`, last.outcome].join(" · ")
     : "Калибровка завершена. Ожидание первой попытки.";
@@ -295,7 +308,8 @@ function drawAssessment(frame) {
     mark.textContent = label + " — " + outcome;
     mark.dataset.status = ruleStyles[outcome] ?? "unknown";
   }
-  $("assessmentScore").textContent = last?.score != null ? `Балл — ${last.score}/100` : last?.note ?? "";
+  $("assessmentScore").textContent = pending ? "Проверяем выпрямление…" :
+    last?.score != null ? `Балл — ${last.score}/100` : last?.note ?? "";
   const summary = frame.summary;
   if (summary) {
     const grade = summary.rating === null ? "—" : `${summary.rating}/5${summary.preliminary ? " (предварительно)" : ""}`;
@@ -310,13 +324,14 @@ function showCorrection(message = "", severity = "") {
   visible("cue", !message);
 }
 
-function handleFrame(run, frame) {
+function handleFrame(run, frame, capturedAt) {
   run.frame = frame;
   $("reps").textContent = frame.count;
   drawPose(frame);
-  drawAssessment(frame);
   if (!frame.ready) {
+    drawAssessment(frame);
     run.correctionUntil = 0;
+    run.pendingAssessment = null;
     stopVoiceHints();
     showCorrection();
     visible("phase", false);
@@ -327,20 +342,37 @@ function handleFrame(run, frame) {
   }
   if (run.started === null) run.started = performance.now();
   const now = performance.now();
-  const completed = frame.assessments ?? (frame.assessment ? [frame.assessment] : []);
-  for (const assessment of completed) {
-    if (assessment.attempt <= run.lastAssessment) continue;
-    run.lastAssessment = assessment.attempt;
-    const errors = correctionCodes.filter(key => assessment.rules[key] === "ошибка");
-    const warnings = correctionCodes.filter(key => assessment.rules[key] === "предупреждение");
+  for (const assessment of frame.preliminary_assessments) {
+    run.pendingAssessment = assessment;
+  }
+  for (const assessment of [...frame.preliminary_assessments, ...frame.assessments]) {
+    const newAttempt = !run.feedback.has(assessment.attempt);
+    if (newAttempt) {
+      run.feedback.set(assessment.attempt, {capturedAt, codes: new Set(), voiced: false});
+    }
+    const feedback = run.feedback.get(assessment.attempt);
+    const unseen = correctionCodes.filter(code => !feedback.codes.has(code));
+    const errors = unseen.filter(key => assessment.rules[key] === "ошибка");
+    const warnings = unseen.filter(key => assessment.rules[key] === "предупреждение");
     const code = errors[0] ?? warnings[0];
-    run.correction = code ? corrections[code] : "";
-    run.correctionStatus = code ? ruleStyles[assessment.rules[code]] : "";
-    run.correctionUntil = code ? now + CORRECTION_MS : 0;
+    if (code || newAttempt) {
+      run.correction = code ? corrections[code] : "";
+      run.correctionStatus = code ? ruleStyles[assessment.rules[code]] : "";
+      run.correctionUntil = code ? now + CORRECTION_MS : 0;
+    }
     run.assessmentNotice = assessment.note ?? "";
     run.assessmentNoticeUntil = run.assessmentNotice ? now + CORRECTION_MS : 0;
-    if (voiceToggle.checked && voiceContext) voiceQueue.push(...errors, ...warnings);
+    for (const issue of [...errors, ...warnings]) {
+      feedback.codes.add(issue);
+      if (voiceToggle.checked && voiceContext) {
+        voiceQueue.push({code: issue, key: run.key, attempt: assessment.attempt, feedback, queuedAt: now});
+      }
+    }
   }
+  if (frame.assessments.some(result => result.attempt === run.pendingAssessment?.attempt)) {
+    run.pendingAssessment = null;
+  }
+  drawAssessment(frame, run.pendingAssessment);
   playNextVoiceHint();
   visible("phase", frame.angle !== null);
   if (frame.angle !== null) $("phase").textContent = phases[frame.phase] + " · " + Math.round(frame.angle) + "°";
@@ -357,6 +389,7 @@ async function processFrame(run) {
   try {
     if (camera.readyState >= 2 && camera.currentTime !== run.videoTime) {
       run.videoTime = camera.currentTime;
+      const capturedAt = performance.now();
       const scale = Math.min(1, 640 / Math.max(camera.videoWidth, camera.videoHeight));
       capture.width = Math.max(1, Math.round(camera.videoWidth * scale));
       capture.height = Math.max(1, Math.round(camera.videoHeight * scale));
@@ -368,7 +401,7 @@ async function processFrame(run) {
       const frame = await run.pending;
       run.pending = null;
       if (active !== run || run.finishing || epoch !== run.frameEpoch) return;
-      handleFrame(run, frame);
+      handleFrame(run, frame, capturedAt);
     }
     run.next = setTimeout(() => processFrame(run), 16);
   } catch (err) {
@@ -378,7 +411,8 @@ async function processFrame(run) {
 
 async function start() {
   if (active) return;
-  const run = {stream: null, key: null, started: null, countdownDone: false, frameEpoch: 0, correctionUntil: 0, lastAssessment: 0};
+  const run = {stream: null, key: null, started: null, countdownDone: false, frameEpoch: 0,
+               correctionUntil: 0, feedback: new Map(), pendingAssessment: null};
   active = run;
   prepareVoice();
   setChoices(false);
@@ -446,6 +480,7 @@ $("btnCalibrate").onclick = async () => {
   if (!run || run.finishing || run.recalibration) return;
   $("btnCalibrate").disabled = true;
   run.correctionUntil = 0;
+  run.pendingAssessment = null;
   stopVoiceHints();
   showCorrection();
   run.frameEpoch += 1;

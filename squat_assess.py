@@ -29,10 +29,10 @@ class Thresholds:
     window_half: int = 3          # окно нижней точки: плюс-минус столько кадров
     min_valid_frac: float = 0.5   # доля кадров окна с хорошей уверенностью
     # E1
-    f2_warn: float = 15.0
-    f2_err: float = 25.0
-    f1_warn: float = 70.0
-    f1_err: float = 85.0
+    f2_warn: float = 24.0
+    f2_err: float = 34.0
+    f1_warn: float = 79.0
+    f1_err: float = 94.0
     # E2
     f3_warn: float = 35.0
     f3_err: float = 45.0
@@ -49,6 +49,7 @@ class Thresholds:
     f5_warn: float = 6.0
     f5_err: float = 15.0
     f5_window_s: float = 1.0
+    f5_confirm_s: float = 0.12
     # баллы
     pen_err: int = 25
     pen_warn: int = 10
@@ -200,6 +201,7 @@ class AttemptResult:
     features: dict = field(default_factory=dict)   # "F1".. -> число или None
     score: object = None                           # 0..100 или None, если не оценено
     note: str = ""
+    finish_reason: str = "immediate"
 
     @property
     def counted(self):
@@ -322,9 +324,10 @@ def running_median(x, w=5):
     return out
 
 
-def feature_f5(buf, end_frame, last_frame, calib, th, fps):
+def feature_f5(buf, end_frame, last_frame, calib, th, fps, *, start_frame=None):
     """Максимум угла колена после кадра окончания. Возвращает (разница с личным верхом, максимум)."""
-    frames = list(range(end_frame + 1, last_frame + 1))
+    first = end_frame + 1 if start_frame is None else start_frame
+    frames = list(range(first, last_frame + 1))
     if len(frames) < 3:
         return None, None
     pts, ok = side_points(buf, frames, calib, th.min_conf)
@@ -419,8 +422,8 @@ def rule_e1(f1, f2, th):
     return WARN
 
 
-def assess_attempt(buf, ev, last_frame, calib, th, fps, attempt_id):
-    """Оценивает одну попытку по событию счётчика ev (RepEvent) и накопленным точкам."""
+def assess_before_extension(buf, ev, calib, th, fps, attempt_id):
+    """Оценивает признаки, доступные в момент события счётчика."""
     res = AttemptResult(attempt_id, CAT_NA, ev.start_frame, ev.bottom_frame, ev.end_frame)
     if calib is None:
         res.note = "нет калибровки"
@@ -480,23 +483,45 @@ def assess_attempt(buf, ev, last_frame, calib, th, fps, attempt_id):
     known = [o for o in (o7, o9) if o != NA]
     rules["E3"] = ERR if ERR in known else WARN if WARN in known else NORM if known else NA
 
-    f5, f5max = feature_f5(buf, ev.end_frame, last_frame, calib, th, fps)
-    res.features["F5"] = f5
-    rules["E4"] = zone(f5, th.f5_warn, th.f5_err)
-
     res.features["F6_down_s"] = (ev.bottom_frame - ev.start_frame) / fps
     res.features["F6_up_s"] = (ev.end_frame - ev.bottom_frame) / fps
     res.rules = rules
-    res.score = score_from_rules(rules, th)
     return res
+
+
+def finish_extension(result, f5, th, reason):
+    result.features["F5"] = f5
+    result.rules["E4"] = zone(f5, th.f5_warn, th.f5_err)
+    result.score = score_from_rules(result.rules, th)
+    result.finish_reason = reason
+    return result
+
+
+def finish_at_turn(buf, result, last_frame, calib, th, fps):
+    # Сглаженный угол запаздывает, поэтому в окно входят кадры перед вершиной.
+    peak = result.end_frame
+    start = max(result.bottom_frame, peak - max(3, round(0.20 * fps)))
+    stop = min(last_frame, peak + max(2, round(0.08 * fps)))
+    f5, _ = feature_f5(buf, peak, stop, calib, th, fps, start_frame=start)
+    return finish_extension(result, f5, th, "ascent_reversal")
+
+
+def assess_attempt(buf, ev, last_frame, calib, th, fps, attempt_id):
+    result = assess_before_extension(buf, ev, calib, th, fps, attempt_id)
+    if result.counted and ev.ended_at_turn:
+        finish_at_turn(buf, result, last_frame, calib, th, fps)
+    elif result.counted:
+        f5, _ = feature_f5(buf, result.end_frame, last_frame, calib, th, fps)
+        finish_extension(result, f5, th, "full_assessment")
+    return result
 
 
 class SquatAssessor:
     """Потоковый оценщик. На каждый кадр: update(frame_idx, kpts, event, fsm_state)
     -> список готовых AttemptResult (обычно пустой).
 
-    Попытка, засчитанная счётчиком, оценивается после окна F5 (до 1 с после кадра
-    окончания или до начала следующего спуска). Остальные - сразу."""
+    В preliminary доступны E1–E3 для новых повторений. Итоговый результат
+    готов после подтверждения выпрямления или завершения окна F5."""
 
     def __init__(self, fps=30.0, th=None):
         self.fps = fps
@@ -505,6 +530,7 @@ class SquatAssessor:
         self.calibrator = Calibrator(fps, self.th)
         self.calib = None
         self.pending = []
+        self.preliminary = []
         self.results = []
         self.next_id = 1
 
@@ -516,39 +542,62 @@ class SquatAssessor:
         self.calibrator = Calibrator(self.fps, self.th)
         self.calib = None
         self.pending = []
+        self.preliminary = []
 
     def update(self, frame_idx, kpts, event=None, fsm_state="UP"):
         self.buf.add(frame_idx, kpts)
+        self.preliminary = []
         done = []
         if self.calib is None:
             self.calib = self.calibrator.update(kpts)
             return done  # во время калибровки попытки не оцениваем
         if event is not None:
-            if event.valid:
-                self.pending.append(event)
+            result = assess_before_extension(self.buf, event, self.calib, self.th, self.fps, self.next_id)
+            self.next_id += 1
+            if result.counted and not event.ended_at_turn:
+                self.preliminary.append(result)
+                self.pending.append(result)
             else:
-                done.append(self._finish(event, frame_idx))
+                if result.counted:
+                    finish_at_turn(self.buf, result, frame_idx, self.calib, self.th, self.fps)
+                self.results.append(result)
+                done.append(result)
         keep = []
-        for ev in self.pending:
-            window_end = ev.end_frame + int(self.th.f5_window_s * self.fps)
-            if frame_idx >= window_end or (frame_idx > ev.end_frame and fsm_state in ("DESCENT", "BOTTOM")):
-                done.append(self._finish(ev, frame_idx))
+        for result in self.pending:
+            window_end = result.end_frame + int(self.th.f5_window_s * self.fps)
+            if frame_idx >= window_end:
+                done.append(self._finish(result, frame_idx, "window_elapsed"))
+            elif frame_idx > result.end_frame and fsm_state in ("DESCENT", "BOTTOM"):
+                done.append(self._finish(result, frame_idx, "next_descent"))
+            elif self._extension_confirmed(result, frame_idx):
+                done.append(self._finish(result, frame_idx, "extension_confirmed"))
             else:
-                keep.append(ev)
+                keep.append(result)
         self.pending = keep
         return done
 
     def flush(self, last_frame):
         """Конец записи: оценить ожидающие попытки."""
-        done = [self._finish(ev, last_frame) for ev in self.pending]
+        done = [self._finish(result, last_frame, "flushed") for result in self.pending]
         self.pending = []
         return done
 
-    def _finish(self, ev, frame_idx):
-        r = assess_attempt(self.buf, ev, frame_idx, self.calib, self.th, self.fps, self.next_id)
-        self.next_id += 1
-        self.results.append(r)
-        return r
+    def _extension_confirmed(self, result, frame_idx):
+        need = max(3, math.ceil(self.th.f5_confirm_s * self.fps))
+        if frame_idx - result.end_frame < need:
+            return False
+        recent, visible = side_points(self.buf, range(frame_idx - need + 1, frame_idx + 1),
+                                      self.calib, self.th.min_conf)
+        if not visible.all() or not np.all(f1_fn(recent) >= self.calib.knee_top - self.th.f5_warn):
+            return False
+        f5, _ = feature_f5(self.buf, result.end_frame, frame_idx, self.calib, self.th, self.fps)
+        return zone(f5, self.th.f5_warn, self.th.f5_err) == NORM
+
+    def _finish(self, result, frame_idx, reason):
+        f5, _ = feature_f5(self.buf, result.end_frame, frame_idx, self.calib, self.th, self.fps)
+        finish_extension(result, f5, self.th, reason)
+        self.results.append(result)
+        return result
 
     def summary(self):
         return summarize(self.results)

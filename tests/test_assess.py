@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from rep_counter import SQUAT, RepCounter
 from squat_assess import (CAT_NA, CAT_PARTIAL, CAT_REP, ERR, NA, NORM, WARN, AttemptResult,
                           Calibrator, SquatAssessor, Thresholds, angle3, rating_from_mean,
-                          score_from_rules, summarize, thigh_tilt, trunk_lean)
+                          rule_e1, score_from_rules, summarize, thigh_tilt, trunk_lean)
 import synth
 
 FPS = 30.0
@@ -53,6 +53,11 @@ class Scoring(unittest.TestCase):
     def test_rating_bounds(self):
         for mean, r in [(100, 5), (90, 5), (89.9, 4), (75, 4), (74, 3), (60, 3), (59, 2), (40, 2), (39, 1), (0, 1)]:
             self.assertEqual(rating_from_mean(mean), r, mean)
+
+    def test_depth_tolerance(self):
+        self.assertEqual(rule_e1(79.0, 24.0, self.th), NORM)
+        self.assertEqual(rule_e1(94.0, 34.0, self.th), WARN)
+        self.assertEqual(rule_e1(95.0, 35.0, self.th), ERR)
 
     def test_summary_and_preliminary(self):
         def mk(cat, score):
@@ -104,9 +109,11 @@ class Attempts(unittest.TestCase):
         self.assertEqual(r.score, 100)
 
     def test_e1_shallow(self):
-        _, r = self.one(bottom=95.0, lean_bottom=14.0)
-        self.assertEqual(r.category, CAT_REP)
-        self.assertEqual(r.rules["E1"], ERR)
+        for bottom, expected in ((95.0, WARN), (105.0, ERR)):
+            with self.subTest(bottom=bottom):
+                _, r = self.one(bottom=bottom, lean_bottom=14.0)
+                self.assertEqual(r.category, CAT_REP)
+                self.assertEqual(r.rules["E1"], expected)
 
     def test_partial_attempt_not_counted(self):
         counter, r = self.one(top=165.0, bottom=137.0, lean_bottom=5.0)  # размах 28°
@@ -118,6 +125,12 @@ class Attempts(unittest.TestCase):
         counter, asr, out = run(synth.squat_frames(bottom=160.0, lean_bottom=3.0))  # размах 10
         self.assertEqual(counter.count, 0)
         self.assertEqual(out, [])
+
+    def test_partial_with_small_hip_drop_is_assessed(self):
+        counter, result = self.one(top=170.0, bottom=146.0, lean_bottom=5.0)
+        self.assertEqual(counter.count, 0)
+        self.assertEqual(result.category, CAT_PARTIAL)
+        self.assertEqual(result.rules["E1"], ERR)
 
     def test_knee_cycle_with_stationary_hips_is_ignored(self):
         for bottom in (137.0, 120.0):
@@ -184,6 +197,53 @@ class Attempts(unittest.TestCase):
     def test_e4_no_full_extension(self):
         _, r = self.one(top_after=145.0)
         self.assertEqual(r.rules["E4"], ERR)
+        self.assertEqual(r.finish_reason, "window_elapsed")
+
+    def test_back_to_back_squats_after_incomplete_extension(self):
+        for peak in (130.0, 140.0):
+            with self.subTest(peak=peak):
+                first = synth.squat_frames(bottom=75.0, top_after=peak, pause_s=0, stand_after_s=0)
+                second = synth.squat_frames(top=peak, bottom=75.0, top_after=170.0, stand_before_s=0)
+                counter, _, results = run(first + second)
+                self.assertEqual(counter.count, 2)
+                self.assertEqual(len(results), 2)
+                first_result, second_result = results
+                self.assertEqual(first_result.finish_reason, "ascent_reversal")
+                self.assertEqual(first_result.end_frame, second_result.start_frame)
+                self.assertEqual((first_result.rules["E4"], second_result.rules["E4"]), (ERR, NORM))
+
+    def test_small_bounce_near_bottom_does_not_split_squat(self):
+        first = synth.squat_frames(bottom=75.0, top_after=95.0, pause_s=0, stand_after_s=0)
+        second = synth.squat_frames(top=95.0, bottom=75.0, top_after=170.0, stand_before_s=0)
+        counter, _, results = run(first + second)
+        self.assertEqual(counter.count, 1)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].rules["E4"], NORM)
+
+    def test_preliminary_then_early_final_after_slow_extension(self):
+        frames = synth.squat_frames(bottom=95.0, up_s=2.3)
+        counter = RepCounter(dataclasses.replace(SQUAT, fps=FPS))
+        assessor = SquatAssessor(FPS)
+        preliminary = []
+        final = []
+        for pose in frames:
+            sample, event = counter.update(pose)
+            for result in assessor.update(sample.frame_idx, pose, event, counter.state):
+                final.append((sample.frame_idx, result))
+            for result in assessor.preliminary:
+                self.assertIsNotNone(event)
+                self.assertEqual(result.rules["E1"], WARN)
+                self.assertNotIn("E4", result.rules)
+                self.assertIsNone(result.score)
+                preliminary.append(result.attempt_id)
+        self.assertEqual(len(preliminary), 1)
+        self.assertEqual(len(final), 1)
+        frame_idx, result = final[0]
+        self.assertEqual(result.attempt_id, preliminary[0])
+        self.assertEqual(result.rules["E1"], WARN)
+        self.assertEqual(result.rules["E4"], NORM)
+        self.assertEqual(result.finish_reason, "extension_confirmed")
+        self.assertLess(frame_idx - result.end_frame, FPS)
 
     def test_low_confidence_not_evaluated(self):
         _, r = self.one(low_conf_bottom=True, hold_s=1.5)

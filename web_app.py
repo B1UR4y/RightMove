@@ -8,6 +8,7 @@ import threading
 import time
 import webbrowser
 from dataclasses import asdict, replace
+from datetime import datetime
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,7 +23,7 @@ from rep_counter import MultiPersonRepCounter, SQUAT
 
 from squat_assess import CAT_NA, ERR, NA, WARN, SquatAssessor
 
-API_VERSION = "assessment-2"
+API_VERSION = "assessment-3"
 ROOT = Path(__file__).resolve().parent
 WARMUP_FRAMES = 8
 RULE_NAMES = {
@@ -34,7 +35,7 @@ RULE_NAMES = {
 
 
 class Workout:
-    def __init__(self, now):
+    def __init__(self, now, log_path=None):
         self.last_seen = now
         self.warmup = []
         self.counter = None
@@ -42,11 +43,15 @@ class Workout:
         self.rep_numbers = {}
         self.last_assessment = None
         self.assessments = []
+        self.preliminary_assessments = []
+        self.attempt_times = {}
+        self.log_path = log_path
         self.wrong_view = False
 
     def update(self, boxes, people, now):
         self.last_seen = now
         self.assessments = []
+        self.preliminary_assessments = []
         if self.counter is None:
             self.warmup.append(now)
             if len(self.warmup) < WARMUP_FRAMES:
@@ -60,9 +65,13 @@ class Workout:
         was_ready = self.assessor.calib is not None
         if was_ready and frame.event is not None and frame.event.valid:
             self.rep_numbers[frame.event.end_frame] = self.count + 1
+        if was_ready and frame.event is not None:
+            attempt = self.assessor.next_id
+            self.attempt_times[attempt] = time.monotonic()
         completed = self.assessor.update(
             self.counter.frame_idx, frame.kpts, frame.event, self.counter.state
         )
+        evaluated_at = time.monotonic()
         if not was_ready and self.assessor.calib is not None:
             if self.assessor.calib.view_ok:
                 # После стойки ждём новое движение, сохраняя общую нумерацию кадров.
@@ -72,9 +81,16 @@ class Workout:
             else:
                 self.wrong_view = True
                 self.assessor.recalibrate()
-        if completed:
-            self.assessments = [self.describe(result) for result in completed]
-            self.last_assessment = self.assessments[-1]
+        self.preliminary_assessments = [self.describe(result) for result in self.assessor.preliminary]
+        if was_ready and frame.event is not None:
+            self.log_timing("counter_event", attempt, self.attempt_times[attempt],
+                            counted=frame.event.valid, counter_reason=frame.event.reason,
+                            end_frame=frame.event.end_frame, ended_at_turn=frame.event.ended_at_turn,
+                            frame=self.counter.frame_idx, fps=round(self.assessor.fps, 2))
+        for result in self.assessor.preliminary:
+            self.log_timing("preliminary_ready", result.attempt_id, evaluated_at,
+                            rules=result.rules, frame=self.counter.frame_idx)
+        self.record_completed(completed, evaluated_at)
         return frame
 
     @property
@@ -88,9 +104,31 @@ class Workout:
             self.wrong_view = False
 
     def _flush(self):
-        completed = self.assessor.flush(self.counter.frame_idx)
+        self.record_completed(self.assessor.flush(self.counter.frame_idx), time.monotonic())
+
+    def record_completed(self, completed, now):
         if completed:
-            self.last_assessment = self.describe(completed[-1])
+            self.assessments = [self.describe(result) for result in completed]
+            self.last_assessment = self.assessments[-1]
+        for result in completed:
+            self.log_timing("assessment_ready", result.attempt_id, now,
+                            frame=self.counter.frame_idx, rules=result.rules, score=result.score,
+                            e4_gap_deg=result.features.get("F5"), finish_reason=result.finish_reason)
+
+    def log_timing(self, event, attempt, now=None, **details):
+        if self.log_path is None:
+            return
+        entry = {"time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                 "event": event, "attempt": attempt, **details}
+        if now is not None and attempt in self.attempt_times:
+            entry["counter_to_event_ms"] = round((now - self.attempt_times[attempt]) * 1000, 1)
+        try:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.log_path.open("a", encoding="utf-8") as file:
+                file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            print(f"Не удалось записать журнал задержек: {exc}", flush=True)
+            self.log_path = None
 
     def describe(self, result):
         return {
@@ -145,7 +183,8 @@ class PoseService:
             self.sessions = {key: item for key, item in self.sessions.items()
                              if now - item.last_seen < 300}
             key = secrets.token_urlsafe(24)
-            self.sessions[key] = Workout(now)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            self.sessions[key] = Workout(now, ROOT / "logs" / f"web_latency_{stamp}.jsonl")
         return key
 
     def close(self, key):
@@ -158,6 +197,13 @@ class PoseService:
             workout = self.sessions[key]
             workout.recalibrate()
             workout.last_seen = time.monotonic()
+
+    def voice_started(self, key, attempt, code, from_frame_ms, queue_ms, now):
+        with self.lock:
+            workout = self.sessions[key]
+            if attempt in workout.attempt_times:
+                workout.log_timing("first_voice_started", attempt, now, rule=code,
+                                   browser_frame_to_voice_ms=from_frame_ms, browser_queue_ms=queue_ms)
 
     def frame(self, key, image):
         with self.lock:
@@ -181,6 +227,7 @@ class PoseService:
                 "sides": sample.sides_used if ready and sample else 0,
                 "assessment": workout.last_assessment,
                 "assessments": workout.assessments,
+                "preliminary_assessments": workout.preliminary_assessments,
             }
 
 
@@ -220,6 +267,26 @@ class Handler(SimpleHTTPRequestHandler):
             except KeyError:
                 return self.respond(410, {"error": "Сессия завершена. Начните тренировку ещё раз."})
             return self.respond(200, {})
+        if self.path == "/api/voice-start":
+            now = time.monotonic()
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                if self.headers.get_content_type() != "application/json" or not 0 < size <= 512:
+                    return self.respond(400, {})
+                data = json.loads(self.rfile.read(size))
+                attempt, code = data["attempt"], data["rule"]
+                delays = data["frame_to_voice_ms"], data["queue_ms"]
+                if type(attempt) is not int or code not in RULE_NAMES or not all(
+                    type(value) in (float, int) and 0 <= value <= 3600000 for value in delays
+                ):
+                    return self.respond(400, {})
+            except (ValueError, KeyError, TypeError):
+                return self.respond(400, {})
+            try:
+                service.voice_started(key, attempt, code, *delays, now)
+            except KeyError:
+                return self.respond(410, {})
+            return self.respond(200, {})
         if self.path != "/api/frame":
             return self.respond(404, {})
         try:
@@ -238,7 +305,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.respond(200, data)
 
     def log_request(self, code="-", size="-"):
-        if self.path != "/api/frame" or code != 200:
+        if self.path not in ("/api/frame", "/api/voice-start") or code != 200:
             super().log_request(code, size)
 
 

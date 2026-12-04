@@ -182,6 +182,7 @@ class RepEvent:
     duration_ms: float
     valid: bool
     reason: str = ""           # почему не засчитано
+    ended_at_turn: bool = False
 
 
 class RepFSM:
@@ -215,6 +216,11 @@ class RepFSM:
         self.bottom = None
         self.bottom_frame = None
 
+    def _complete_ascent(self, frame_idx, ended_at_turn=False):
+        duration_s = (frame_idx - self.start_frame) / self.config.fps
+        valid = duration_s >= self.config.min_rep_s
+        return self._event(frame_idx, valid, "" if valid else "слишком быстро", ended_at_turn=ended_at_turn)
+
     def _has_hip_drop(self, frame_idx):
         window = self.pose_window
         upper = (self.start_frame - window + 1, self.start_frame)
@@ -235,10 +241,10 @@ class RepFSM:
         # Ход таза измеряем в долях длины торса. Нижняя граница отсекает
         # покачивания, верхняя сохраняет возможность оценить неглубокий присед.
         amplitude = self.top - self.bottom
-        minimum = max(0.09, min(0.20, (amplitude / 100.0) ** 2))
+        minimum = max(0.06, min(0.20, (amplitude / 100.0) ** 2))
         return min(np.mean(descent, axis=0)) >= minimum
 
-    def _event(self, frame_idx, valid, reason=""):
+    def _event(self, frame_idx, valid, reason="", ended_at_turn=False):
         if self.config.check_hip_drop and not self._has_hip_drop(frame_idx):
             return None
         if valid:
@@ -253,6 +259,7 @@ class RepFSM:
             duration_ms=1000.0 * (frame_idx - self.start_frame) / self.config.fps,
             valid=valid,
             reason=reason,
+            ended_at_turn=ended_at_turn,
         )
 
     def update(self, angle, frame_idx, pose=None):
@@ -311,21 +318,34 @@ class RepFSM:
                 self.bottom_frame = frame_idx
             elif angle > self.bottom + cfg.rise_hyst:
                 self.state = ASCENT
+                self.ascent_peak = angle
+                self.ascent_peak_frame = frame_idx
 
         elif self.state == ASCENT:
+            if angle >= self.ascent_peak:
+                self.ascent_peak = angle
+                self.ascent_peak_frame = frame_idx
+            amplitude = self.top - self.bottom
+            if angle >= self.top - cfg.return_frac * amplitude:
+                ev = self._complete_ascent(frame_idx)
+                self._back_to_up(angle, frame_idx)
+                return ev
+            # Короткий подъём у дна не отделяет повторение.
+            if (self.ascent_peak - self.bottom >= max(2 * cfg.rise_hyst, 0.35 * amplitude)
+                    and self.ascent_peak - angle >= cfg.rise_hyst
+                    and frame_idx - self.ascent_peak_frame >= max(2, round(0.08 * cfg.fps))):
+                ev = self._complete_ascent(self.ascent_peak_frame, ended_at_turn=True)
+                if ev is not None:
+                    self._back_to_up(self.ascent_peak, self.ascent_peak_frame)
+                    self.bottom = angle
+                    self.bottom_frame = frame_idx
+                    self.state = BOTTOM if self.top - angle >= cfg.min_amplitude else DESCENT
+                    return ev
             if angle < self.bottom:
                 # Снова пошёл вниз глубже прежнего низа
                 self.state = BOTTOM
                 self.bottom = angle
                 self.bottom_frame = frame_idx
-            elif angle >= self.top - cfg.return_frac * (self.top - self.bottom):
-                duration_s = (frame_idx - self.start_frame) / cfg.fps
-                if duration_s < cfg.min_rep_s:
-                    ev = self._event(frame_idx, valid=False, reason="слишком быстро")
-                else:
-                    ev = self._event(frame_idx, valid=True)
-                self._back_to_up(angle, frame_idx)
-                return ev
 
         return None
 
