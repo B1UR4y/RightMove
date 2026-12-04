@@ -22,13 +22,81 @@ const cues = {
 };
 const CORRECTION_MS = 4000;
 const corrections = {
-  E1: "Опускайтесь чуть ниже.",
-  E2: "Держите корпус чуть вертикальнее.",
+  E1: "Опускайтесь ниже.",
+  E2: "Держите спину вертикально.",
   E3: "Поднимайте таз и плечи вместе.",
-  E4: "Выпрямляйтесь в верхней точке.",
+  E4: "Выпрямляйтесь полностью.",
 };
+const correctionCodes = Object.keys(corrections);
+const voiceToggle = $("voiceHints");
+const voiceQueue = [];
+let voiceContext;
+let voiceBuffers;
+let voiceSource;
 let active = null;
 let report = null;
+
+function prepareVoice() {
+  if (!voiceToggle.checked || !window.AudioContext) return;
+  try {
+    if (!voiceContext) {
+      voiceContext = new window.AudioContext();
+      Promise.all(correctionCodes.map(async code => {
+        try {
+          const response = await fetch(`audio/${code.toLowerCase()}.wav`);
+          if (!response.ok) return [code, null];
+          return [code, await voiceContext.decodeAudioData(await response.arrayBuffer())];
+        } catch {
+          return [code, null];
+        }
+      })).then(entries => {
+        voiceBuffers = new Map(entries);
+        playNextVoiceHint();
+      });
+    }
+    voiceContext.resume().then(playNextVoiceHint).catch(() => {});
+  } catch { /* The written hints stay available. */ }
+}
+
+function playNextVoiceHint() {
+  if (!voiceToggle.checked || voiceSource || !voiceBuffers || voiceContext.state !== "running") return;
+  while (voiceQueue.length) {
+    const buffer = voiceBuffers.get(voiceQueue.shift());
+    if (!buffer) continue;
+    const source = voiceContext.createBufferSource();
+    source.buffer = buffer;
+    source.connect(voiceContext.destination);
+    voiceSource = source;
+    source.onended = () => {
+      if (voiceSource !== source) return;
+      voiceSource = null;
+      source.disconnect();
+      playNextVoiceHint();
+    };
+    try {
+      source.start();
+      return;
+    } catch {
+      voiceSource = null;
+      source.disconnect();
+    }
+  }
+}
+
+function stopVoiceHints() {
+  voiceQueue.length = 0;
+  if (!voiceSource) return;
+  const source = voiceSource;
+  voiceSource = null;
+  source.onended = null;
+  source.stop();
+  source.disconnect();
+}
+
+voiceToggle.onchange = () => {
+  if (voiceToggle.checked) prepareVoice();
+  else stopVoiceHints();
+};
 
 function formatTime(ms) {
   const s = Math.floor(ms / 1000);
@@ -167,6 +235,7 @@ function openReport() {
 async function finish(run, message = "", showReport = true) {
   if (active !== run || run.finishing) return;
   run.finishing = true;
+  stopVoiceHints();
   showCorrection();
   const duration = run.started === null ? 0 : performance.now() - run.started;
   clearInterval(run.clock);
@@ -248,7 +317,7 @@ function handleFrame(run, frame) {
   drawAssessment(frame);
   if (!frame.ready) {
     run.correctionUntil = 0;
-    run.lastAssessment = frame.assessment?.attempt;
+    stopVoiceHints();
     showCorrection();
     visible("phase", false);
     $("cue").textContent = frame.wrong_view && frame.calibration === 0
@@ -257,19 +326,22 @@ function handleFrame(run, frame) {
     return;
   }
   if (run.started === null) run.started = performance.now();
-  const assessment = frame.assessment;
   const now = performance.now();
-  if (assessment && assessment.attempt !== run.lastAssessment) {
+  const completed = frame.assessments ?? (frame.assessment ? [frame.assessment] : []);
+  for (const assessment of completed) {
+    if (assessment.attempt <= run.lastAssessment) continue;
     run.lastAssessment = assessment.attempt;
-    const codes = Object.keys(corrections);
-    const code = codes.find(key => assessment.rules[key] === "ошибка")
-      ?? codes.find(key => assessment.rules[key] === "предупреждение");
+    const errors = correctionCodes.filter(key => assessment.rules[key] === "ошибка");
+    const warnings = correctionCodes.filter(key => assessment.rules[key] === "предупреждение");
+    const code = errors[0] ?? warnings[0];
     run.correction = code ? corrections[code] : "";
     run.correctionStatus = code ? ruleStyles[assessment.rules[code]] : "";
     run.correctionUntil = code ? now + CORRECTION_MS : 0;
     run.assessmentNotice = assessment.note ?? "";
     run.assessmentNoticeUntil = run.assessmentNotice ? now + CORRECTION_MS : 0;
+    if (voiceToggle.checked && voiceContext) voiceQueue.push(...errors, ...warnings);
   }
+  playNextVoiceHint();
   visible("phase", frame.angle !== null);
   if (frame.angle !== null) $("phase").textContent = phases[frame.phase] + " · " + Math.round(frame.angle) + "°";
   const showAdvice = frame.sides > 0 && now < run.correctionUntil;
@@ -306,8 +378,9 @@ async function processFrame(run) {
 
 async function start() {
   if (active) return;
-  const run = {stream: null, key: null, started: null, countdownDone: false, frameEpoch: 0, correctionUntil: 0};
+  const run = {stream: null, key: null, started: null, countdownDone: false, frameEpoch: 0, correctionUntil: 0, lastAssessment: 0};
   active = run;
+  prepareVoice();
   setChoices(false);
   $("exercise").disabled = $("btnStart").disabled = $("btnReport").disabled = true;
   $("btnStop").disabled = false;
@@ -373,6 +446,7 @@ $("btnCalibrate").onclick = async () => {
   if (!run || run.finishing || run.recalibration) return;
   $("btnCalibrate").disabled = true;
   run.correctionUntil = 0;
+  stopVoiceHints();
   showCorrection();
   run.frameEpoch += 1;
   clearTimeout(run.next);

@@ -41,10 +41,12 @@ class Workout:
         self.assessor = None
         self.rep_numbers = {}
         self.last_assessment = None
+        self.assessments = []
         self.wrong_view = False
 
     def update(self, boxes, people, now):
         self.last_seen = now
+        self.assessments = []
         if self.counter is None:
             self.warmup.append(now)
             if len(self.warmup) < WARMUP_FRAMES:
@@ -71,7 +73,8 @@ class Workout:
                 self.wrong_view = True
                 self.assessor.recalibrate()
         if completed:
-            self.last_assessment = self.describe(completed[-1])
+            self.assessments = [self.describe(result) for result in completed]
+            self.last_assessment = self.assessments[-1]
         return frame
 
     @property
@@ -177,6 +180,7 @@ class PoseService:
                 "angle": sample.smoothed if ready and sample and math.isfinite(sample.smoothed) else None,
                 "sides": sample.sides_used if ready and sample else 0,
                 "assessment": workout.last_assessment,
+                "assessments": workout.assessments,
             }
 
 
