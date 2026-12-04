@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Верное движение</title>
-  <link rel="stylesheet" href="style.css?v=corrections-1">
+  <link rel="stylesheet" href="style.css?v=pose-guide-2">
 </head>
 <body>
   <header class="topbar">
@@ -46,13 +46,14 @@
     <section class="stage" aria-label="Тренировка">
       <img class="video" id="demo" src="img/squat-pose.webp" alt="Пример приседания">
       <video class="video camera hidden" id="camera" autoplay muted playsinline></video>
+      <img class="pose-guide hidden" id="poseGuide" src="img/squat-pose.png" width="1024" height="1536" alt="">
       <canvas class="video camera hidden" id="skeleton" aria-hidden="true"></canvas>
       <span class="badge badge-exercise" id="exerciseName">Приседания <span id="previewLabel">· пример</span></span>
       <span class="badge badge-timer" id="timer">00:00</span>
       <div class="reps"><span>Повторения</span><b id="reps">0</b></div>
       <div class="countdown hidden" id="countdown">
         <b id="countdownNum">10</b>
-        <span>Встаньте боком к камере и выпрямитесь</span>
+        <span>Встаньте боком, как на контуре</span>
       </div>
       <div class="camera-error hidden" id="cameraError" role="alert"></div>
       <section class="assessment-panel hidden" id="calibrationPanel" aria-label="Калибровка">
@@ -126,6 +127,6 @@
       <tbody id="repRows"></tbody>
     </table>
   </dialog>
-  <script src="script.js?v=assessment-3"></script>
+  <script src="script.js?v=pose-guide-2"></script>
 </body>
 </html>

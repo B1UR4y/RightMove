@@ -7,6 +7,7 @@ const ruleStyles = {"норма": "ok", "предупреждение": "warning
 const $ = (id) => document.getElementById(id);
 const visible = (id, show) => $(id).classList.toggle("hidden", !show);
 const camera = $("camera");
+const poseGuide = $("poseGuide");
 const capture = document.createElement("canvas");
 const overlay = $("skeleton");
 const edges = [[0,1], [0,2], [1,3], [2,4], [5,6], [5,7], [7,9], [6,8],
@@ -163,6 +164,16 @@ profile.onsubmit = (e) => {
   document.querySelector(".profile").open = false;
 };
 
+function sizePoseGuide() {
+  if (!camera.videoWidth || !camera.videoHeight || !camera.clientWidth || !camera.clientHeight) return;
+  const scale = Math.min(camera.clientWidth / camera.videoWidth, camera.clientHeight / camera.videoHeight);
+  poseGuide.style.maxWidth = `${camera.videoWidth * scale * 0.92}px`;
+  poseGuide.style.maxHeight = `${camera.videoHeight * scale * 0.96}px`;
+}
+
+camera.addEventListener("resize", sizePoseGuide);
+new ResizeObserver(sizePoseGuide).observe(camera);
+
 function drawPose(frame) {
   const ctx = overlay.getContext("2d");
   if (frame && (overlay.width !== frame.width || overlay.height !== frame.height)) {
@@ -255,7 +266,7 @@ async function finish(run, message = "", showReport = true) {
   clearTimeout(run.next);
   run.stream?.getTracks().forEach(track => track.stop());
   camera.srcObject = null;
-  for (const id of ["camera", "skeleton", "countdown", "phase", "calibrationPanel", "assessmentPanel", "btnCalibrate"]) visible(id, false);
+  for (const id of ["camera", "poseGuide", "skeleton", "countdown", "phase", "calibrationPanel", "assessmentPanel", "btnCalibrate"]) visible(id, false);
   visible("demo", true);
   visible("previewLabel", true);
   $("btnStop").disabled = $("btnCalibrate").disabled = true;
@@ -288,6 +299,7 @@ async function finish(run, message = "", showReport = true) {
 }
 
 function drawAssessment(frame, pending = null) {
+  visible("poseGuide", !frame.ready);
   visible("calibrationPanel", !frame.ready);
   visible("assessmentPanel", frame.ready);
   if (!frame.ready) {
@@ -437,6 +449,8 @@ async function start() {
     visible("demo", false);
     visible("previewLabel", false);
     visible("camera", true);
+    sizePoseGuide();
+    visible("poseGuide", true);
     $("cue").textContent = "Подключение к модели…";
     const {session} = await api("session");
     if (active !== run) { releaseSession(session); return; }
@@ -485,6 +499,8 @@ $("btnCalibrate").onclick = async () => {
   showCorrection();
   run.frameEpoch += 1;
   clearTimeout(run.next);
+  drawAssessment({ready: false, calibration: 0, wrong_view: false});
+  visible("phase", false);
   run.recalibration = (async () => {
     await run.pending;
     if (!run.finishing) await api("recalibrate", {headers: {"X-Session": run.key}});
@@ -498,8 +514,6 @@ $("btnCalibrate").onclick = async () => {
   }
   run.recalibration = null;
   if (active !== run || run.finishing) return;
-  drawAssessment({ready: false, calibration: 0, wrong_view: false});
-  visible("phase", false);
   $("btnCalibrate").disabled = false;
   processFrame(run);
 };
