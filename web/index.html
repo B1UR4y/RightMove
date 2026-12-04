@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Верное движение</title>
-  <link rel="stylesheet" href="style.css?v=pose-guide-2">
+  <link rel="stylesheet" href="style.css?v=report-charts-2">
 </head>
 <body>
   <header class="topbar">
@@ -115,11 +115,43 @@
     <h2 id="reportTitle">Приседания</h2>
     <div class="tiles">
       <div class="tile"><span>Повторения</span><b id="reportReps"></b></div>
-      <div class="tile"><span>Неполные приседы</span><b id="reportShort"></b></div>
       <div class="tile"><span>Время</span><b id="reportTime"></b></div>
     </div>
     <p class="report-score"><strong>Оценка подхода</strong> <span id="reportRating">—</span></p>
     <p class="report-label" id="reportDetails"></p>
+    <p class="report-label hidden" id="reportChartEmpty">Графики появятся после первого засчитанного повторения.</p>
+    <div class="report-charts hidden" id="reportCharts">
+      <p class="report-label hidden" id="reportChartScope">Графики построены по засчитанным повторениям.</p>
+      <section class="report-chart" aria-labelledby="errorChartTitle">
+        <h3 id="errorChartTitle">Ошибки и предупреждения по типам</h3>
+        <ul class="chart-legend">
+          <li><span class="error-bar-swatch" data-status="warning" aria-hidden="true"></span>Предупреждения</li>
+          <li><span class="error-bar-swatch" data-status="error" aria-hidden="true"></span>Ошибки</li>
+        </ul>
+        <ul class="error-bars" id="errorBars" aria-label="Количество предупреждений и ошибок за тренировку"></ul>
+        <ul class="error-chart-labels" id="errorChartLabels"></ul>
+      </section>
+      <section class="report-chart" aria-labelledby="matrixTitle">
+        <h3 id="matrixTitle">Оценка техники по повторениям</h3>
+        <div class="chart-scroll" tabindex="0" role="region" aria-label="Матрица ошибок по номерам повторений">
+          <table class="error-matrix" id="errorMatrix"></table>
+        </div>
+        <ul class="chart-legend matrix-legend" id="matrixLegend"></ul>
+      </section>
+      <section class="report-chart" aria-labelledby="scoreChartTitle">
+        <h3 id="scoreChartTitle">Динамика оценки</h3>
+        <p class="report-label hidden" id="scoreChartEmpty">Пока нет повторений с оценкой.</p>
+        <div id="scoreChart">
+          <ul class="chart-legend">
+            <li><span class="score-swatch" aria-hidden="true"></span>Баллы за повторение</li>
+            <li><span class="score-swatch average" aria-hidden="true"></span>Средний балл к повторению</li>
+          </ul>
+          <div class="chart-scroll" tabindex="0" role="region" aria-label="График оценок по номерам повторений">
+            <svg id="scorePlot" class="score-plot" role="img" aria-labelledby="scorePlotTitle"></svg>
+          </div>
+        </div>
+      </section>
+    </div>
     <h3>Замечания по повторениям</h3>
     <p id="reportEmpty">За тренировку попыток не зарегистрировано.</p>
     <table id="repTable" class="hidden">
@@ -127,6 +159,7 @@
       <tbody id="repRows"></tbody>
     </table>
   </dialog>
-  <script src="script.js?v=pose-guide-2"></script>
+  <script src="report-charts.js?v=2"></script>
+  <script src="script.js?v=report-charts-1"></script>
 </body>
 </html>

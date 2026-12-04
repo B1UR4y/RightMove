@@ -227,7 +227,6 @@ function releaseSession(key) {
 function openReport() {
   if (!report) return;
   $("reportReps").textContent = report.reps;
-  $("reportShort").textContent = report.partial;
   $("reportTime").textContent = formatTime(report.ms);
   $("reportRating").textContent = report.rating === null ? "—" : `${report.rating}/5`;
   const details = [];
@@ -253,6 +252,7 @@ function openReport() {
   }
   visible("repTable", report.attempts.length > 0);
   visible("reportEmpty", report.attempts.length === 0);
+  renderReportCharts(report.attempts);
   if (!$("report").open) $("report").showModal();
 }
 
