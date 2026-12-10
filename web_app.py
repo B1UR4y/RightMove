@@ -20,10 +20,11 @@ import numpy as np
 from camera_demo import YOLO, detect, overall_outcome
 
 from rep_counter import MultiPersonRepCounter, SQUAT
+from pushup_assess import PUSHUP_RULES, PushupAssessor
 
 from squat_assess import CAT_NA, ERR, NA, WARN, SquatAssessor
 
-API_VERSION = "assessment-3"
+API_VERSION = "assessment-6"
 ROOT = Path(__file__).resolve().parent
 WARMUP_FRAMES = 8
 RULE_NAMES = {
@@ -32,10 +33,14 @@ RULE_NAMES = {
     "E3": "Таз поднимается раньше плеч",
     "E4": "Неполное выпрямление",
 }
+EXERCISE_RULES = {"squat": RULE_NAMES, "pushup": PUSHUP_RULES}
+HALPE_WEIGHTS = ROOT / "data/training_runs/halpe26_v1/weights/best.pt"
 
 
 class Workout:
-    def __init__(self, now, log_path=None):
+    def __init__(self, now, log_path=None, exercise="squat"):
+        self.exercise = exercise
+        self.rules = EXERCISE_RULES[exercise]
         self.last_seen = now
         self.warmup = []
         self.counter = None
@@ -52,14 +57,23 @@ class Workout:
         self.last_seen = now
         self.assessments = []
         self.preliminary_assessments = []
-        if self.counter is None:
+        if self.assessor is None:
             self.warmup.append(now)
             if len(self.warmup) < WARMUP_FRAMES:
                 return None
             elapsed = self.warmup[-1] - self.warmup[0]
             fps = max(1.0, min(60.0, (WARMUP_FRAMES - 1) / max(elapsed, 0.001)))
-            self.counter = MultiPersonRepCounter(replace(SQUAT, fps=fps))
-            self.assessor = SquatAssessor(fps)
+            if self.exercise == "pushup":
+                self.assessor = PushupAssessor(fps)
+            else:
+                self.counter = MultiPersonRepCounter(replace(SQUAT, fps=fps))
+                self.assessor = SquatAssessor(fps)
+
+        if self.exercise == "pushup":
+            frame, completed = self.assessor.update(boxes, people, now)
+            if completed is not None:
+                self.record_completed([completed], time.monotonic())
+            return frame
 
         frame = self.counter.update(boxes, people)
         was_ready = self.assessor.calib is not None
@@ -104,15 +118,20 @@ class Workout:
             self.wrong_view = False
 
     def _flush(self):
-        self.record_completed(self.assessor.flush(self.counter.frame_idx), time.monotonic())
+        completed = (self.assessor.flush() if self.exercise == "pushup"
+                     else self.assessor.flush(self.counter.frame_idx))
+        self.record_completed(completed, time.monotonic())
 
     def record_completed(self, completed, now):
+        if self.exercise == "pushup":
+            for result in completed:
+                self.rep_numbers[result.end_frame] = result.attempt_id
         if completed:
             self.assessments = [self.describe(result) for result in completed]
             self.last_assessment = self.assessments[-1]
         for result in completed:
             self.log_timing("assessment_ready", result.attempt_id, now,
-                            frame=self.counter.frame_idx, rules=result.rules, score=result.score,
+                            frame=(self.counter or self.assessor).frame_idx, rules=result.rules, score=result.score,
                             e4_gap_deg=result.features.get("F5"), finish_reason=result.finish_reason)
 
     def log_timing(self, event, attempt, now=None, **details):
@@ -136,14 +155,15 @@ class Workout:
             "rep": self.rep_numbers.get(result.end_frame),
             "category": result.category,
             "outcome": overall_outcome(result),
-            "rules": {code: result.rules.get(code, NA) for code in RULE_NAMES},
+            "rules": {code: result.rules.get(code, NA) for code in self.rules},
+            "head_raised": result.features.get("head_raised", False),
             "score": result.score,
             "note": result.note if result.category == CAT_NA else "",
             "unchecked": [
-                RULE_NAMES.get(code, code) for code, value in result.rules.items() if value == NA
+                self.rules.get(code, code) for code, value in result.rules.items() if value == NA
             ],
             "issues": [
-                {"name": RULE_NAMES.get(code, code), "status": value}
+                {"name": self.rules.get(code, code), "status": value}
                 for code, value in result.rules.items() if value in (ERR, WARN)
             ],
         }
@@ -167,24 +187,38 @@ class Workout:
         summary = asdict(assessor.summary())
         summary["not_evaluated"] += len(missing)
         summary["preliminary"] = bool(attempts) and summary["not_evaluated"] * 2 >= len(attempts)
-        return {**summary, "reps": self.count, "attempts": attempts}
+        return {**summary, "exercise": self.exercise, "rule_names": self.rules,
+                "reps": self.count, "attempts": attempts}
+
+    def calibration_status(self):
+        if self.assessor is None:
+            return False, 0, ""
+        if self.exercise == "pushup":
+            return self.assessor.calibration is not None, self.assessor.progress, self.assessor.hint
+        ready = self.assessor.calib is not None
+        return ready, 100 if ready else round(100 * self.assessor.calibrator.progress), ""
 
 
 class PoseService:
     def __init__(self, weights):
         self.model = YOLO(str(weights))
+        self.pushup_model = self.model if Path(weights).resolve() == HALPE_WEIGHTS.resolve() else None
         detect(self.model, np.zeros((480, 640, 3), dtype=np.uint8))
         self.sessions = {}
         self.lock = threading.Lock()
 
-    def open(self):
+    def open(self, exercise="squat"):
         now = time.monotonic()
         with self.lock:
+            if exercise == "pushup" and self.pushup_model is None:
+                if not HALPE_WEIGHTS.is_file():
+                    raise FileNotFoundError("Для отжиманий нужны веса модели Halpe-26.")
+                self.pushup_model = YOLO(str(HALPE_WEIGHTS))
             self.sessions = {key: item for key, item in self.sessions.items()
                              if now - item.last_seen < 300}
             key = secrets.token_urlsafe(24)
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-            self.sessions[key] = Workout(now, ROOT / "logs" / f"web_latency_{stamp}.jsonl")
+            self.sessions[key] = Workout(now, ROOT / "logs" / f"web_latency_{stamp}.jsonl", exercise)
         return key
 
     def close(self, key):
@@ -208,19 +242,21 @@ class PoseService:
     def frame(self, key, image):
         with self.lock:
             workout = self.sessions[key]
-            boxes, people = detect(self.model, image)
+            model = self.pushup_model if workout.exercise == "pushup" else self.model
+            boxes, people = detect(model, image)
             result = workout.update(boxes, people, time.monotonic())
-            ready = workout.assessor is not None and workout.assessor.calib is not None
+            ready, progress, hint = workout.calibration_status()
             sample = result.sample if result is not None else None
             points = result.kpts if result is not None else None
             return {
                 "points": [] if points is None else np.where(np.isfinite(points), points, 0).tolist(),
+                "track_id": result.track_id if result is not None else None,
                 "width": image.shape[1], "height": image.shape[0],
                 "ready": ready,
-                "calibration": (100 if ready else round(100 * workout.assessor.calibrator.progress))
-                if workout.assessor is not None else 0,
+                "calibration": progress,
+                "setup_hint": hint,
                 "wrong_view": workout.wrong_view,
-                "phase": workout.counter.state if ready else "UP",
+                "phase": (workout.counter or workout.assessor).state if ready else "UP",
                 "count": workout.count,
                 "summary": asdict(workout.assessor.summary()) if workout.assessor is not None else None,
                 "angle": sample.smoothed if ready and sample and math.isfinite(sample.smoothed) else None,
@@ -255,7 +291,13 @@ class Handler(SimpleHTTPRequestHandler):
         service = self.server.pose
         key = self.headers.get("X-Session", "")
         if self.path == "/api/session":
-            return self.respond(201, {"session": service.open()})
+            exercise = self.headers.get("X-Exercise", "squat")
+            if exercise not in EXERCISE_RULES:
+                return self.respond(400, {"error": "Упражнение не поддерживается."})
+            try:
+                return self.respond(201, {"session": service.open(exercise)})
+            except FileNotFoundError as exc:
+                return self.respond(503, {"error": str(exc)})
         if self.path == "/api/finish":
             summary = service.close(key)
             if summary is None:

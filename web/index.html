@@ -53,7 +53,7 @@
       <div class="reps"><span>Повторения</span><b id="reps">0</b></div>
       <div class="countdown hidden" id="countdown">
         <b id="countdownNum">10</b>
-        <span>Встаньте боком, как на контуре</span>
+        <span id="countdownInstruction">Встаньте боком, как на контуре</span>
       </div>
       <div class="camera-error hidden" id="cameraError" role="alert"></div>
       <section class="assessment-panel hidden" id="calibrationPanel" aria-label="Калибровка">
@@ -64,7 +64,7 @@
       </section>
       <section class="assessment-panel hidden" id="assessmentPanel" aria-label="Оценка техники">
         <p id="assessmentTitle" role="status">Ожидание первой попытки</p>
-        <ul class="rule-grid" aria-label="Правила оценки">
+        <ul class="rule-grid" id="ruleGrid" aria-label="Правила оценки">
           <li><span id="ruleE1" class="rule-mark" data-status="unknown"></span></li>
           <li><span id="ruleE2" class="rule-mark" data-status="unknown"></span></li>
           <li><span id="ruleE3" class="rule-mark" data-status="unknown"></span></li>
@@ -159,7 +159,7 @@
       <tbody id="repRows"></tbody>
     </table>
   </dialog>
-  <script src="report-charts.js?v=2"></script>
-  <script src="script.js?v=report-charts-1"></script>
+  <script src="report-charts.js?v=3"></script>
+  <script src="script.js?v=pushup-3"></script>
 </body>
 </html>

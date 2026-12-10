@@ -1,6 +1,6 @@
 "use strict";
 
-const API_VERSION = "assessment-3";
+const API_VERSION = "assessment-6";
 const ruleLabels = {E1: "Глубина", E2: "Наклон", E3: "Подъём таза", E4: "Выпрямление"};
 const ruleStyles = {"норма": "ok", "предупреждение": "warning", "ошибка": "error"};
 
@@ -29,6 +29,21 @@ const corrections = {
   E4: "Выпрямляйтесь полностью.",
 };
 const correctionCodes = Object.keys(corrections);
+const exercises = {
+  squat: {name: "Приседания", labels: ruleLabels, corrections, cues,
+          setup: "Встаньте боком в полный рост и стойте спокойно.",
+          view: "Плечо, бедро, колено и лодыжка должны быть видны сбоку."},
+  pushup: {name: "Отжимания",
+          labels: {P1: "Глубина", P2: "Разгибание рук", P3: "Провисание таза", P4: "Подъём таза", P5: "Положение головы"},
+          corrections: {P1: "Опускайтесь ниже.", P2: "Выпрямляйте руки в верхней точке.",
+                        P3: "Поднимите таз до линии корпуса.", P4: "Опустите таз до линии корпуса.",
+                        P5: "Держите голову на линии корпуса."},
+          cues: {UP: "Начните отжимание", DESCENT: "Продолжайте опускаться",
+                 BOTTOM: "Начинайте подъём", ASCENT: "Выпрямляйте руки"},
+          setup: "Примите верхнюю опору боком к камере, кисти под плечами.",
+          view: "Плечи, локти, кисти и ноги должны быть видны сбоку."},
+};
+let selectedExercise = "squat";
 const voiceToggle = $("voiceHints");
 const voiceQueue = [];
 let voiceContext;
@@ -127,10 +142,22 @@ $("choices").onclick = (e) => {
   if (!button) return;
   setChoices(false);
   $("exercise").focus();
-  if (button.dataset.exercise !== "squat") {
+  if (!Object.hasOwn(exercises, button.dataset.exercise)) {
     $("devTitle").textContent = button.textContent;
     $("development").showModal();
+    return;
   }
+  selectedExercise = button.dataset.exercise;
+  const {name, setup} = exercises[selectedExercise];
+  $("exercise").textContent = name + " ▾";
+  $("exerciseName").firstChild.textContent = name + " ";
+  voiceToggle.closest("label").classList.toggle("hidden", selectedExercise === "pushup");
+  $("countdownInstruction").textContent = selectedExercise === "squat" ? "Встаньте боком, как на контуре" : setup;
+  $("cue").textContent = selectedExercise === "pushup" ? setup : "Для начала тренировки нажмите «Старт»";
+  $("reps").textContent = "0";
+  $("timer").textContent = "00:00";
+  visible("cameraError", false);
+  updatePreview();
 };
 document.addEventListener("click", (e) => {
   if (!e.target.closest(".exercise-picker")) setChoices(false);
@@ -202,6 +229,8 @@ function drawPose(frame) {
 }
 
 function updatePreview() {
+  visible("demo", selectedExercise === "squat" && !active);
+  visible("previewLabel", selectedExercise === "squat" && !active);
   $("demo").src = $("showSkeleton").checked ? "img/squat-pose.webp" : "img/squat.webp";
   drawPose(active?.frame);
 }
@@ -226,6 +255,7 @@ function releaseSession(key) {
 
 function openReport() {
   if (!report) return;
+  $("reportTitle").textContent = exercises[report.exercise].name;
   $("reportReps").textContent = report.reps;
   $("reportTime").textContent = formatTime(report.ms);
   $("reportRating").textContent = report.rating === null ? "—" : `${report.rating}/5`;
@@ -252,7 +282,7 @@ function openReport() {
   }
   visible("repTable", report.attempts.length > 0);
   visible("reportEmpty", report.attempts.length === 0);
-  renderReportCharts(report.attempts);
+  renderReportCharts(report.attempts, report.exercise === "pushup" ? report.rule_names : undefined);
   if (!$("report").open) $("report").showModal();
 }
 
@@ -267,8 +297,8 @@ async function finish(run, message = "", showReport = true) {
   run.stream?.getTracks().forEach(track => track.stop());
   camera.srcObject = null;
   for (const id of ["camera", "poseGuide", "skeleton", "countdown", "phase", "calibrationPanel", "assessmentPanel", "btnCalibrate"]) visible(id, false);
-  visible("demo", true);
-  visible("previewLabel", true);
+  visible("demo", run.exercise === "squat");
+  visible("previewLabel", run.exercise === "squat");
   $("btnStop").disabled = $("btnCalibrate").disabled = true;
   let receivedReport = false;
   if (run.key && run.countdownDone && showReport) {
@@ -299,22 +329,23 @@ async function finish(run, message = "", showReport = true) {
 }
 
 function drawAssessment(frame, pending = null) {
-  visible("poseGuide", !frame.ready);
+  const exercise = exercises[selectedExercise];
+  visible("poseGuide", !frame.ready && selectedExercise === "squat");
   visible("calibrationPanel", !frame.ready);
   visible("assessmentPanel", frame.ready);
   if (!frame.ready) {
     $("calibrationProgress").value = frame.calibration;
     $("calibrationPercent").textContent = frame.calibration + "%";
-    $("calibrationStatus").textContent = frame.wrong_view
+    $("calibrationStatus").textContent = frame.setup_hint || (frame.wrong_view
       ? "Ракурс не подходит. Повернитесь боком к камере."
-      : "Встаньте боком в полный рост и стойте спокойно.";
+      : exercise.setup);
     return;
   }
   const last = pending ?? frame.assessment;
   $("assessmentTitle").textContent = last
     ? [last.rep === null ? last.category : `Повторение № ${last.rep}`, last.outcome].join(" · ")
     : "Калибровка завершена. Ожидание первой попытки.";
-  for (const [code, label] of Object.entries(ruleLabels)) {
+  for (const [code, label] of Object.entries(exercise.labels)) {
     const outcome = last?.rules[code] ?? "не оценено";
     const mark = $("rule" + code);
     mark.textContent = label + " — " + outcome;
@@ -337,9 +368,10 @@ function showCorrection(message = "", severity = "") {
 }
 
 function handleFrame(run, frame, capturedAt) {
+  const exercise = exercises[run.exercise];
   run.frame = frame;
   $("reps").textContent = frame.count;
-  drawPose(frame);
+  drawPose(run.frame);
   if (!frame.ready) {
     drawAssessment(frame);
     run.correctionUntil = 0;
@@ -347,9 +379,9 @@ function handleFrame(run, frame, capturedAt) {
     stopVoiceHints();
     showCorrection();
     visible("phase", false);
-    $("cue").textContent = frame.wrong_view && frame.calibration === 0
+    $("cue").textContent = frame.setup_hint || (frame.wrong_view && frame.calibration === 0
       ? "Повернитесь боком к камере."
-      : `Стойте спокойно боком к камере. Калибровка ${frame.calibration}%`;
+      : exercise.setup);
     return;
   }
   if (run.started === null) run.started = performance.now();
@@ -363,12 +395,13 @@ function handleFrame(run, frame, capturedAt) {
       run.feedback.set(assessment.attempt, {capturedAt, codes: new Set(), voiced: false});
     }
     const feedback = run.feedback.get(assessment.attempt);
-    const unseen = correctionCodes.filter(code => !feedback.codes.has(code));
+    const unseen = Object.keys(exercise.corrections).filter(code => !feedback.codes.has(code));
     const errors = unseen.filter(key => assessment.rules[key] === "ошибка");
     const warnings = unseen.filter(key => assessment.rules[key] === "предупреждение");
     const code = errors[0] ?? warnings[0];
     if (code || newAttempt) {
-      run.correction = code ? corrections[code] : "";
+      run.correction = code === "P5" && assessment.head_raised
+        ? "Опустите голову до линии корпуса." : exercise.corrections[code] ?? "";
       run.correctionStatus = code ? ruleStyles[assessment.rules[code]] : "";
       run.correctionUntil = code ? now + CORRECTION_MS : 0;
     }
@@ -376,7 +409,7 @@ function handleFrame(run, frame, capturedAt) {
     run.assessmentNoticeUntil = run.assessmentNotice ? now + CORRECTION_MS : 0;
     for (const issue of [...errors, ...warnings]) {
       feedback.codes.add(issue);
-      if (voiceToggle.checked && voiceContext) {
+      if (voiceToggle.checked && voiceContext && run.exercise === "squat") {
         voiceQueue.push({code: issue, key: run.key, attempt: assessment.attempt, feedback, queuedAt: now});
       }
     }
@@ -391,8 +424,8 @@ function handleFrame(run, frame, capturedAt) {
   const showAdvice = frame.sides > 0 && now < run.correctionUntil;
   showCorrection(showAdvice ? run.correction : "", showAdvice ? run.correctionStatus : "");
   $("cue").textContent = !frame.sides
-    ? "Плечо, бедро, колено и лодыжка должны быть видны сбоку."
-    : now < run.assessmentNoticeUntil ? run.assessmentNotice : cues[frame.phase];
+    ? exercise.view
+    : now < run.assessmentNoticeUntil ? run.assessmentNotice : exercise.cues[frame.phase];
 }
 
 async function processFrame(run) {
@@ -424,9 +457,18 @@ async function processFrame(run) {
 async function start() {
   if (active) return;
   const run = {stream: null, key: null, started: null, countdownDone: false, frameEpoch: 0,
-               correctionUntil: 0, feedback: new Map(), pendingAssessment: null};
+               exercise: selectedExercise, correctionUntil: 0, feedback: new Map(), pendingAssessment: null};
   active = run;
-  prepareVoice();
+  const exercise = exercises[run.exercise];
+  if (run.exercise === "squat") prepareVoice();
+  $("ruleGrid").replaceChildren(...Object.keys(exercise.labels).map(code => {
+    const item = document.createElement("li");
+    const mark = document.createElement("span");
+    mark.id = "rule" + code;
+    mark.className = "rule-mark";
+    item.append(mark);
+    return item;
+  }));
   setChoices(false);
   $("exercise").disabled = $("btnStart").disabled = $("btnReport").disabled = true;
   $("btnStop").disabled = false;
@@ -450,9 +492,9 @@ async function start() {
     visible("previewLabel", false);
     visible("camera", true);
     sizePoseGuide();
-    visible("poseGuide", true);
+    visible("poseGuide", run.exercise === "squat");
     $("cue").textContent = "Подключение к модели…";
-    const {session} = await api("session");
+    const {session} = await api("session", {headers: {"X-Exercise": run.exercise}});
     if (active !== run) { releaseSession(session); return; }
     run.key = session;
     drawPose(null);
@@ -474,7 +516,7 @@ async function start() {
       visible("btnCalibrate", true);
       $("btnCalibrate").disabled = false;
       $("btnStop").textContent = "Завершить";
-      $("cue").textContent = "Встаньте прямо, боком к камере";
+      $("cue").textContent = exercise.setup;
       processFrame(run);
     }, 100);
   } catch (err) {
@@ -498,6 +540,8 @@ $("btnCalibrate").onclick = async () => {
   stopVoiceHints();
   showCorrection();
   run.frameEpoch += 1;
+  run.frame = null;
+  drawPose(null);
   clearTimeout(run.next);
   drawAssessment({ready: false, calibration: 0, wrong_view: false});
   visible("phase", false);

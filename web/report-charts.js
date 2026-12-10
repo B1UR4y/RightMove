@@ -17,8 +17,8 @@ const barSeries = [
   {status: "ошибка", label: "Ошибки"},
 ];
 
-function reportChartData(attempts) {
-  const counts = Object.fromEntries(Object.keys(reportRuleNames).map(code => [
+function reportChartData(attempts, names) {
+  const counts = Object.fromEntries(Object.keys(names).map(code => [
     code, Object.fromEntries(barSeries.map(({status}) => [status, 0])),
   ]));
   let total = 0;
@@ -37,13 +37,14 @@ function reportChartData(attempts) {
   return {repetitions, counts, scored};
 }
 
-function renderErrorBars(counts) {
+function renderErrorBars(counts, names) {
   const maximum = Math.max(1, ...Object.values(counts).flatMap(totals => Object.values(totals)));
   const bars = document.getElementById("errorBars");
+  bars.style.gridTemplateColumns = `repeat(${Object.keys(names).length}, minmax(0, 1fr))`;
   const labels = document.getElementById("errorChartLabels");
   bars.replaceChildren();
   labels.replaceChildren();
-  for (const [code, lines] of Object.entries(reportRuleNames)) {
+  for (const [code, lines] of Object.entries(names)) {
     const name = lines.join(" ");
     const column = document.createElement("li");
     const pair = document.createElement("div");
@@ -74,7 +75,7 @@ function renderErrorBars(counts) {
   }
 }
 
-function renderErrorMatrix(repetitions) {
+function renderErrorMatrix(repetitions, names) {
   const table = document.getElementById("errorMatrix");
   table.replaceChildren();
   const header = table.createTHead().insertRow();
@@ -91,11 +92,12 @@ function renderErrorMatrix(repetitions) {
   }
 
   const body = table.createTBody();
-  for (const [code, [firstLine, secondLine]] of Object.entries(reportRuleNames)) {
+  for (const [code, [firstLine, secondLine]] of Object.entries(names)) {
     const row = body.insertRow();
     const label = document.createElement("th");
     label.scope = "row";
-    label.append(`${code} ${firstLine}`, document.createElement("br"), secondLine);
+    label.textContent = `${code} ${firstLine}`;
+    if (secondLine) label.append(document.createElement("br"), secondLine);
     row.append(label);
     for (const {rules} of repetitions) {
       const status = rules[code] ?? "не оценено";
@@ -165,14 +167,15 @@ function renderScorePlot(repetitions) {
   }
 }
 
-function renderReportCharts(attempts) {
-  const {repetitions, counts, scored} = reportChartData(attempts);
+function renderReportCharts(attempts, ruleNames) {
+  const names = ruleNames ? Object.fromEntries(Object.entries(ruleNames).map(([code, name]) => [code, [name]])) : reportRuleNames;
+  const {repetitions, counts, scored} = reportChartData(attempts, names);
   document.getElementById("reportCharts").classList.toggle("hidden", !repetitions.length);
   document.getElementById("reportChartEmpty").classList.toggle("hidden", Boolean(repetitions.length));
   if (!repetitions.length) return;
   document.getElementById("reportChartScope").classList.toggle("hidden", attempts.length === repetitions.length);
-  renderErrorBars(counts);
-  renderErrorMatrix(repetitions);
+  renderErrorBars(counts, names);
+  renderErrorMatrix(repetitions, names);
   document.getElementById("scoreChart").classList.toggle("hidden", !scored);
   document.getElementById("scoreChartEmpty").classList.toggle("hidden", Boolean(scored));
   if (scored) renderScorePlot(repetitions);
