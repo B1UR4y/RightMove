@@ -24,7 +24,7 @@ from pushup_assess import PUSHUP_RULES, PushupAssessor
 
 from squat_assess import CAT_NA, ERR, NA, WARN, SquatAssessor
 
-API_VERSION = "assessment-6"
+API_VERSION = "assessment-9"
 ROOT = Path(__file__).resolve().parent
 WARMUP_FRAMES = 8
 RULE_NAMES = {
@@ -34,7 +34,9 @@ RULE_NAMES = {
     "E4": "Неполное выпрямление",
 }
 EXERCISE_RULES = {"squat": RULE_NAMES, "pushup": PUSHUP_RULES}
+COCO_WEIGHTS = ROOT / "yolov8n-pose.pt"
 HALPE_WEIGHTS = ROOT / "data/training_runs/halpe26_v1/weights/best.pt"
+PUSHUP_WEIGHTS = {"coco17": COCO_WEIGHTS, "halpe26": HALPE_WEIGHTS}
 
 
 class Workout:
@@ -126,6 +128,7 @@ class Workout:
         if self.exercise == "pushup":
             for result in completed:
                 self.rep_numbers[result.end_frame] = result.attempt_id
+                self.attempt_times[result.attempt_id] = now
         if completed:
             self.assessments = [self.describe(result) for result in completed]
             self.last_assessment = self.assessments[-1]
@@ -156,7 +159,6 @@ class Workout:
             "category": result.category,
             "outcome": overall_outcome(result),
             "rules": {code: result.rules.get(code, NA) for code in self.rules},
-            "head_raised": result.features.get("head_raised", False),
             "score": result.score,
             "note": result.note if result.category == CAT_NA else "",
             "unchecked": [
@@ -200,9 +202,10 @@ class Workout:
 
 
 class PoseService:
-    def __init__(self, weights):
+    def __init__(self, weights, pushup_weights=HALPE_WEIGHTS):
+        self.pushup_weights = Path(pushup_weights).resolve()
         self.model = YOLO(str(weights))
-        self.pushup_model = self.model if Path(weights).resolve() == HALPE_WEIGHTS.resolve() else None
+        self.pushup_model = self.model if Path(weights).resolve() == self.pushup_weights else None
         detect(self.model, np.zeros((480, 640, 3), dtype=np.uint8))
         self.sessions = {}
         self.lock = threading.Lock()
@@ -211,9 +214,9 @@ class PoseService:
         now = time.monotonic()
         with self.lock:
             if exercise == "pushup" and self.pushup_model is None:
-                if not HALPE_WEIGHTS.is_file():
-                    raise FileNotFoundError("Для отжиманий нужны веса модели Halpe-26.")
-                self.pushup_model = YOLO(str(HALPE_WEIGHTS))
+                if not self.pushup_weights.is_file():
+                    raise FileNotFoundError(f"Файл весов для отжиманий не найден: {self.pushup_weights}")
+                self.pushup_model = YOLO(str(self.pushup_weights))
             self.sessions = {key: item for key, item in self.sessions.items()
                              if now - item.last_seen < 300}
             key = secrets.token_urlsafe(24)
@@ -255,6 +258,11 @@ class PoseService:
                 "ready": ready,
                 "calibration": progress,
                 "setup_hint": hint,
+                "setup_issue": (
+                    workout.assessor.setup_issue
+                    if workout.exercise == "pushup" and workout.assessor is not None
+                    else None
+                ),
                 "wrong_view": workout.wrong_view,
                 "phase": (workout.counter or workout.assessor).state if ready else "UP",
                 "count": workout.count,
@@ -318,7 +326,7 @@ class Handler(SimpleHTTPRequestHandler):
                 data = json.loads(self.rfile.read(size))
                 attempt, code = data["attempt"], data["rule"]
                 delays = data["frame_to_voice_ms"], data["queue_ms"]
-                if type(attempt) is not int or code not in RULE_NAMES or not all(
+                if type(attempt) is not int or code not in (*RULE_NAMES, *PUSHUP_RULES) or not all(
                     type(value) in (float, int) and 0 <= value <= 3600000 for value in delays
                 ):
                     return self.respond(400, {})
@@ -355,10 +363,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
-    parser.add_argument("--model", type=Path, default=ROOT / "yolov8n-pose.pt")
+    parser.add_argument("--model", type=Path, default=COCO_WEIGHTS)
+    parser.add_argument("--pushup-model", choices=PUSHUP_WEIGHTS, default="halpe26", help="модель для отжиманий")
     args = parser.parse_args()
     print("Загрузка модели оценки позы…", flush=True)
-    service = PoseService(args.model)
+    service = PoseService(args.model, PUSHUP_WEIGHTS[args.pushup_model])
     handler = partial(Handler, directory=str(ROOT / "web"))
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
         server.pose = service

@@ -1,6 +1,6 @@
 "use strict";
 
-const API_VERSION = "assessment-6";
+const API_VERSION = "assessment-9";
 const ruleLabels = {E1: "Глубина", E2: "Наклон", E3: "Подъём таза", E4: "Выпрямление"};
 const ruleStyles = {"норма": "ok", "предупреждение": "warning", "ошибка": "error"};
 
@@ -28,21 +28,25 @@ const corrections = {
   E3: "Поднимайте таз и плечи вместе.",
   E4: "Выпрямляйтесь полностью.",
 };
-const correctionCodes = Object.keys(corrections);
+const pushupSetupLabels = {P7: "Кисти впереди плеч", P8: "Кисти позади плеч"};
 const exercises = {
   squat: {name: "Приседания", labels: ruleLabels, corrections, cues,
           setup: "Встаньте боком в полный рост и стойте спокойно.",
           view: "Плечо, бедро, колено и лодыжка должны быть видны сбоку."},
   pushup: {name: "Отжимания",
-          labels: {P1: "Глубина", P2: "Разгибание рук", P3: "Провисание таза", P4: "Подъём таза", P5: "Положение головы"},
-          corrections: {P1: "Опускайтесь ниже.", P2: "Выпрямляйте руки в верхней точке.",
-                        P3: "Поднимите таз до линии корпуса.", P4: "Опустите таз до линии корпуса.",
-                        P5: "Держите голову на линии корпуса."},
+          labels: {P1: "Глубина", P2: "Разгибание рук", P3: "Провисание таза", P4: "Подъём таза",
+                   P5: "Голова опущена", P6: "Голова поднята"},
+          corrections: {P1: "Опускайтесь ниже.", P2: "Выпрямляйте руки полностью.",
+                        P3: "Держите таз вровень со спиной.", P4: "Опустите таз до линии корпуса.",
+                        P5: "Поднимите голову.", P6: "Опустите голову."},
           cues: {UP: "Начните отжимание", DESCENT: "Продолжайте опускаться",
                  BOTTOM: "Начинайте подъём", ASCENT: "Выпрямляйте руки"},
           setup: "Примите верхнюю опору боком к камере, кисти под плечами.",
           view: "Плечи, локти, кисти и ноги должны быть видны сбоку."},
 };
+const correctionCodes = [
+  ...Object.keys(corrections), ...Object.keys(exercises.pushup.corrections), ...Object.keys(pushupSetupLabels),
+];
 let selectedExercise = "squat";
 const voiceToggle = $("voiceHints");
 const voiceQueue = [];
@@ -92,7 +96,7 @@ function playNextVoiceHint() {
     };
     try {
       source.start();
-      if (!hint.feedback.voiced) {
+      if (hint.feedback && !hint.feedback.voiced) {
         hint.feedback.voiced = true;
         const now = performance.now();
         api("voice-start", {
@@ -124,7 +128,10 @@ function stopVoiceHints() {
 
 voiceToggle.onchange = () => {
   if (voiceToggle.checked) prepareVoice();
-  else stopVoiceHints();
+  else {
+    stopVoiceHints();
+    if (active) active.setupHintQueued = false;
+  }
 };
 
 function formatTime(ms) {
@@ -151,7 +158,6 @@ $("choices").onclick = (e) => {
   const {name, setup} = exercises[selectedExercise];
   $("exercise").textContent = name + " ▾";
   $("exerciseName").firstChild.textContent = name + " ";
-  voiceToggle.closest("label").classList.toggle("hidden", selectedExercise === "pushup");
   $("countdownInstruction").textContent = selectedExercise === "squat" ? "Встаньте боком, как на контуре" : setup;
   $("cue").textContent = selectedExercise === "pushup" ? setup : "Для начала тренировки нажмите «Старт»";
   $("reps").textContent = "0";
@@ -336,7 +342,7 @@ function drawAssessment(frame, pending = null) {
   if (!frame.ready) {
     $("calibrationProgress").value = frame.calibration;
     $("calibrationPercent").textContent = frame.calibration + "%";
-    $("calibrationStatus").textContent = frame.setup_hint || (frame.wrong_view
+    $("calibrationStatus").textContent = pushupSetupLabels[frame.setup_issue] || frame.setup_hint || (frame.wrong_view
       ? "Ракурс не подходит. Повернитесь боком к камере."
       : exercise.setup);
     return;
@@ -376,13 +382,28 @@ function handleFrame(run, frame, capturedAt) {
     drawAssessment(frame);
     run.correctionUntil = 0;
     run.pendingAssessment = null;
-    stopVoiceHints();
+    const setupIssue = frame.setup_issue ?? null;
+    if (run.setupIssue !== setupIssue) {
+      stopVoiceHints();
+      run.setupIssue = setupIssue;
+      run.setupHintQueued = false;
+    }
+    if (setupIssue && !run.setupHintQueued && voiceToggle.checked && voiceContext) {
+      run.setupHintQueued = true;
+      voiceQueue.push({code: setupIssue});
+      playNextVoiceHint();
+    }
     showCorrection();
     visible("phase", false);
     $("cue").textContent = frame.setup_hint || (frame.wrong_view && frame.calibration === 0
       ? "Повернитесь боком к камере."
       : exercise.setup);
     return;
+  }
+  if (run.setupIssue) {
+    stopVoiceHints();
+    run.setupIssue = null;
+    run.setupHintQueued = false;
   }
   if (run.started === null) run.started = performance.now();
   const now = performance.now();
@@ -400,8 +421,7 @@ function handleFrame(run, frame, capturedAt) {
     const warnings = unseen.filter(key => assessment.rules[key] === "предупреждение");
     const code = errors[0] ?? warnings[0];
     if (code || newAttempt) {
-      run.correction = code === "P5" && assessment.head_raised
-        ? "Опустите голову до линии корпуса." : exercise.corrections[code] ?? "";
+      run.correction = exercise.corrections[code] ?? "";
       run.correctionStatus = code ? ruleStyles[assessment.rules[code]] : "";
       run.correctionUntil = code ? now + CORRECTION_MS : 0;
     }
@@ -409,7 +429,7 @@ function handleFrame(run, frame, capturedAt) {
     run.assessmentNoticeUntil = run.assessmentNotice ? now + CORRECTION_MS : 0;
     for (const issue of [...errors, ...warnings]) {
       feedback.codes.add(issue);
-      if (voiceToggle.checked && voiceContext && run.exercise === "squat") {
+      if (voiceToggle.checked && voiceContext) {
         voiceQueue.push({code: issue, key: run.key, attempt: assessment.attempt, feedback, queuedAt: now});
       }
     }
@@ -457,10 +477,11 @@ async function processFrame(run) {
 async function start() {
   if (active) return;
   const run = {stream: null, key: null, started: null, countdownDone: false, frameEpoch: 0,
-               exercise: selectedExercise, correctionUntil: 0, feedback: new Map(), pendingAssessment: null};
+               exercise: selectedExercise, correctionUntil: 0, feedback: new Map(), pendingAssessment: null,
+               setupIssue: null, setupHintQueued: false};
   active = run;
   const exercise = exercises[run.exercise];
-  if (run.exercise === "squat") prepareVoice();
+  prepareVoice();
   $("ruleGrid").replaceChildren(...Object.keys(exercise.labels).map(code => {
     const item = document.createElement("li");
     const mark = document.createElement("span");
@@ -537,6 +558,8 @@ $("btnCalibrate").onclick = async () => {
   $("btnCalibrate").disabled = true;
   run.correctionUntil = 0;
   run.pendingAssessment = null;
+  run.setupIssue = null;
+  run.setupHintQueued = false;
   stopVoiceHints();
   showCorrection();
   run.frameEpoch += 1;
