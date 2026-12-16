@@ -17,7 +17,8 @@ os.environ.setdefault("YOLO_OFFLINE", "true")
 
 import cv2
 import numpy as np
-from camera_demo import YOLO, detect, overall_outcome
+import torch
+from camera_demo import DEVICE, YOLO, detect, overall_outcome
 
 from rep_counter import MultiPersonRepCounter, SQUAT
 from pushup_assess import PUSHUP_RULES, PushupAssessor
@@ -366,8 +367,13 @@ def main():
     parser.add_argument("--model", type=Path, default=COCO_WEIGHTS)
     parser.add_argument("--pushup-model", choices=PUSHUP_WEIGHTS, default="halpe26", help="модель для отжиманий")
     args = parser.parse_args()
+    if DEVICE == "cpu":
+        parser.error("CUDA недоступна. Запустите RightMove через Start-Web-Halpe26.bat "
+                     "или используйте Python с CUDA-версией PyTorch.")
     print("Загрузка модели оценки позы…", flush=True)
     service = PoseService(args.model, PUSHUP_WEIGHTS[args.pushup_model])
+    device = service.model.predictor.device
+    print(f"Модель работает на {device} ({torch.cuda.get_device_name(device)}).", flush=True)
     handler = partial(Handler, directory=str(ROOT / "web"))
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
         server.pose = service

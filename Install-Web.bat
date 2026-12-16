@@ -18,13 +18,13 @@ python -m venv .venv
 if errorlevel 1 goto failed
 
 :dependencies
-echo Installing PyTorch and torchvision...
-"%VENV_PY%" -m pip install --disable-pip-version-check --no-deps --index-url https://download.pytorch.org/whl/cpu torch==2.14.1 torchvision==0.29.1
+echo Installing PyTorch and torchvision for CUDA 13.0...
+"%VENV_PY%" -m pip install --disable-pip-version-check --no-deps --index-url https://download.pytorch.org/whl/cu130 torch==2.14.1+cu130 torchvision==0.29.1+cu130
 if errorlevel 1 goto failed
 echo Installing RightMove dependencies...
-"%VENV_PY%" -m pip install --disable-pip-version-check -r requirements-web.txt torch==2.14.1 torchvision==0.29.1
+"%VENV_PY%" -m pip install --disable-pip-version-check -r requirements-web.txt torch==2.14.1+cu130 torchvision==0.29.1+cu130
 if errorlevel 1 goto failed
-"%VENV_PY%" -c "import cv2, numpy, torch, torchvision, ultralytics"
+"%VENV_PY%" -c "import cv2, numpy, torch, torchvision, ultralytics; torch.empty(1, device='cuda'); print('CUDA GPU:', torch.cuda.get_device_name(0))"
 if errorlevel 1 goto failed
 echo Installation complete. Run Start-Web-Halpe26.bat.
 if /i not "%~1"=="--no-pause" pause

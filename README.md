@@ -25,6 +25,8 @@ python camera_demo.py --window --model=data/training_runs/halpe26_v1/weights/bes
 
 ## Веб-интерфейс
 
+Веб-приложению нужна видеокарта NVIDIA с CUDA. Скрипты запуска используют `.venv` с рабочей CUDA или системный Python с нужными пакетами. Если подходящего окружения нет, `Install-Web.bat` устанавливает PyTorch с CUDA 13.0 в `.venv`.
+
 Запустите `Start.bat` или выполните в CMD из папки проекта:
 
 ```cmd
@@ -41,7 +43,7 @@ python web_app.py
 Для запуска приседаний и отжиманий с локальными весами Halpe-26:
 
 ```cmd
-python web_app.py --model data/training_runs/halpe26_v1/weights/best.pt --pushup-model halpe26
+Start-Web-Halpe26.bat
 ```
 
 Отжимания по умолчанию используют Halpe-26. Для сравнения можно запустить с `--pushup-model coco17`. Параметр `--model` выбирает веса для приседаний.
