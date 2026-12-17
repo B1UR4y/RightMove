@@ -22,10 +22,12 @@ from camera_demo import DEVICE, YOLO, detect, overall_outcome
 
 from rep_counter import MultiPersonRepCounter, SQUAT
 from pushup_assess import PUSHUP_RULES, PushupAssessor
+from situp_assess import SITUP_RULES, SitupAssessor
+from rtm_pose import RTM_CACHE, RTMPOSE_CHECKPOINT, YOLOX_CHECKPOINT, RtmPose
 
 from squat_assess import CAT_NA, ERR, NA, WARN, SquatAssessor
 
-API_VERSION = "assessment-9"
+API_VERSION = "assessment-10"
 ROOT = Path(__file__).resolve().parent
 WARMUP_FRAMES = 8
 RULE_NAMES = {
@@ -34,10 +36,27 @@ RULE_NAMES = {
     "E3": "Таз поднимается раньше плеч",
     "E4": "Неполное выпрямление",
 }
-EXERCISE_RULES = {"squat": RULE_NAMES, "pushup": PUSHUP_RULES}
+EXERCISE_RULES = {"squat": RULE_NAMES, "pushup": PUSHUP_RULES, "situp": SITUP_RULES}
 COCO_WEIGHTS = ROOT / "yolov8n-pose.pt"
 HALPE_WEIGHTS = ROOT / "data/training_runs/halpe26_v1/weights/best.pt"
 PUSHUP_WEIGHTS = {"coco17": COCO_WEIGHTS, "halpe26": HALPE_WEIGHTS}
+
+
+def unrotate_keypoints(points, height):
+    """Map pixel coordinates from a clockwise-rotated frame back to the camera."""
+    points[:, :2] = np.column_stack((points[:, 1], height - 1 - points[:, 0]))
+
+
+def detect_pushup(model, image):
+    height = image.shape[0]
+    boxes, people = detect(model, cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE))
+    for points in people:
+        unrotate_keypoints(points, height)
+    # Box coordinates describe edges, which can reach the full frame height.
+    for box in boxes:
+        left, top, right, bottom = box
+        box[:] = top, height - right, bottom, height - left
+    return boxes, people
 
 
 class Workout:
@@ -121,12 +140,12 @@ class Workout:
             self.wrong_view = False
 
     def _flush(self):
-        completed = (self.assessor.flush() if self.exercise == "pushup"
+        completed = (self.assessor.flush() if self.exercise in ("pushup", "situp")
                      else self.assessor.flush(self.counter.frame_idx))
         self.record_completed(completed, time.monotonic())
 
     def record_completed(self, completed, now):
-        if self.exercise == "pushup":
+        if self.exercise in ("pushup", "situp"):
             for result in completed:
                 self.rep_numbers[result.end_frame] = result.attempt_id
                 self.attempt_times[result.attempt_id] = now
@@ -196,10 +215,36 @@ class Workout:
     def calibration_status(self):
         if self.assessor is None:
             return False, 0, ""
-        if self.exercise == "pushup":
+        if self.exercise in ("pushup", "situp"):
             return self.assessor.calibration is not None, self.assessor.progress, self.assessor.hint
         ready = self.assessor.calib is not None
         return ready, 100 if ready else round(100 * self.assessor.calibrator.progress), ""
+
+
+class SitupWorkout(Workout):
+    def __init__(self, now, log_path):
+        super().__init__(now, log_path, "situp")
+        self.assessor = SitupAssessor()
+        self.box = None
+        self.shape = None
+        self.detected_at = -math.inf
+
+    def frame(self, model, image, now):
+        rotated = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
+        if self.box is None or self.shape != image.shape or now - self.detected_at >= .1:
+            self.box = model.person_box(rotated)
+            self.shape = image.shape
+            self.detected_at = now
+        points = model.estimate(rotated, self.box)
+        unrotate_keypoints(points, image.shape[0])
+        if len(points) and np.count_nonzero(points[[5, 6, 11, 12, 13, 14], 2] >= .35) < 3:
+            self.box = None
+        self.last_seen = now
+        self.assessments = []
+        completed = self.assessor.update(points, now)
+        if completed is not None:
+            self.record_completed([completed], time.monotonic())
+        return points
 
 
 class PoseService:
@@ -207,6 +252,7 @@ class PoseService:
         self.pushup_weights = Path(pushup_weights).resolve()
         self.model = YOLO(str(weights))
         self.pushup_model = self.model if Path(weights).resolve() == self.pushup_weights else None
+        self.situp_model = None
         detect(self.model, np.zeros((480, 640, 3), dtype=np.uint8))
         self.sessions = {}
         self.lock = threading.Lock()
@@ -214,6 +260,19 @@ class PoseService:
     def open(self, exercise="squat"):
         now = time.monotonic()
         with self.lock:
+            if exercise == "situp" and self.situp_model is None:
+                weights = RTM_CACHE / RTMPOSE_CHECKPOINT
+                detector = RTM_CACHE / YOLOX_CHECKPOINT
+                if not weights.is_file() or not detector.is_file():
+                    raise FileNotFoundError(f"В папке {RTM_CACHE} нужны веса RTMPose Halpe-26 и YOLOX.")
+                try:
+                    model = RtmPose(weights, detector, require_cuda=True)
+                    blank = np.zeros((480, 640, 3), dtype=np.uint8)
+                    model.person_box(blank)
+                    model.predict(blank, manual_box=True)
+                except ImportError as exc:
+                    raise RuntimeError("ONNX Runtime недоступен. Команда установки есть в README.md.") from exc
+                self.situp_model = model
             if exercise == "pushup" and self.pushup_model is None:
                 if not self.pushup_weights.is_file():
                     raise FileNotFoundError(f"Файл весов для отжиманий не найден: {self.pushup_weights}")
@@ -222,7 +281,9 @@ class PoseService:
                              if now - item.last_seen < 300}
             key = secrets.token_urlsafe(24)
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-            self.sessions[key] = Workout(now, ROOT / "logs" / f"web_latency_{stamp}.jsonl", exercise)
+            log_path = ROOT / "logs" / f"web_latency_{stamp}.jsonl"
+            self.sessions[key] = (SitupWorkout(now, log_path) if exercise == "situp"
+                                  else Workout(now, log_path, exercise))
         return key
 
     def close(self, key):
@@ -246,15 +307,26 @@ class PoseService:
     def frame(self, key, image):
         with self.lock:
             workout = self.sessions[key]
-            model = self.pushup_model if workout.exercise == "pushup" else self.model
-            boxes, people = detect(model, image)
-            result = workout.update(boxes, people, time.monotonic())
+            if isinstance(workout, SitupWorkout):
+                points = workout.frame(self.situp_model, image, time.monotonic())
+                angle = workout.assessor.angle
+                sides = int(angle is not None)
+                track_id = None
+            else:
+                if workout.exercise == "pushup":
+                    boxes, people = detect_pushup(self.pushup_model, image)
+                else:
+                    boxes, people = detect(self.model, image)
+                result = workout.update(boxes, people, time.monotonic())
+                sample = result.sample if result is not None else None
+                points = result.kpts if result is not None else None
+                angle = sample.smoothed if sample and math.isfinite(sample.smoothed) else None
+                sides = sample.sides_used if sample else 0
+                track_id = result.track_id if result is not None else None
             ready, progress, hint = workout.calibration_status()
-            sample = result.sample if result is not None else None
-            points = result.kpts if result is not None else None
             return {
                 "points": [] if points is None else np.where(np.isfinite(points), points, 0).tolist(),
-                "track_id": result.track_id if result is not None else None,
+                "track_id": track_id,
                 "width": image.shape[1], "height": image.shape[0],
                 "ready": ready,
                 "calibration": progress,
@@ -268,8 +340,8 @@ class PoseService:
                 "phase": (workout.counter or workout.assessor).state if ready else "UP",
                 "count": workout.count,
                 "summary": asdict(workout.assessor.summary()) if workout.assessor is not None else None,
-                "angle": sample.smoothed if ready and sample and math.isfinite(sample.smoothed) else None,
-                "sides": sample.sides_used if ready and sample else 0,
+                "angle": angle if ready else None,
+                "sides": sides if ready else 0,
                 "assessment": workout.last_assessment,
                 "assessments": workout.assessments,
                 "preliminary_assessments": workout.preliminary_assessments,
@@ -305,7 +377,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.respond(400, {"error": "Упражнение не поддерживается."})
             try:
                 return self.respond(201, {"session": service.open(exercise)})
-            except FileNotFoundError as exc:
+            except (FileNotFoundError, RuntimeError) as exc:
                 return self.respond(503, {"error": str(exc)})
         if self.path == "/api/finish":
             summary = service.close(key)
@@ -317,6 +389,8 @@ class Handler(SimpleHTTPRequestHandler):
                 service.recalibrate(key)
             except KeyError:
                 return self.respond(410, {"error": "Сессия завершена. Начните тренировку ещё раз."})
+            except ValueError as exc:
+                return self.respond(400, {"error": str(exc)})
             return self.respond(200, {})
         if self.path == "/api/voice-start":
             now = time.monotonic()
@@ -327,7 +401,7 @@ class Handler(SimpleHTTPRequestHandler):
                 data = json.loads(self.rfile.read(size))
                 attempt, code = data["attempt"], data["rule"]
                 delays = data["frame_to_voice_ms"], data["queue_ms"]
-                if type(attempt) is not int or code not in (*RULE_NAMES, *PUSHUP_RULES) or not all(
+                if type(attempt) is not int or code not in (*RULE_NAMES, *PUSHUP_RULES, *SITUP_RULES) or not all(
                     type(value) in (float, int) and 0 <= value <= 3600000 for value in delays
                 ):
                     return self.respond(400, {})

@@ -26,14 +26,18 @@ PHRASES = {
     "p6": "Опустите голову.",
     "p7": "Поставьте кисти ниже.",
     "p8": "Поставьте кисти выше.",
+    "s1": "Поднимайтесь выше.",
+    "s2": "Опускайтесь до конца.",
+    "s3": "Не отрывайте ст+опы.",
+    "s4": "Не отрывайте таз.",
 }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exercise", choices=("all", "squat", "pushup"), default="all")
+    parser.add_argument("--exercise", choices=("all", "squat", "pushup", "situp"), default="all")
     args = parser.parse_args()
-    prefix = {"all": "", "squat": "e", "pushup": "p"}[args.exercise]
+    prefix = {"all": "", "squat": "e", "pushup": "p", "situp": "s"}[args.exercise]
     if not MODEL.is_file():
         MODEL.parent.mkdir(parents=True, exist_ok=True)
         print(f"Downloading Silero model to {MODEL}", flush=True)

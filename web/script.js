@@ -1,6 +1,6 @@
 "use strict";
 
-const API_VERSION = "assessment-9";
+const API_VERSION = "assessment-10";
 const ruleLabels = {E1: "Глубина", E2: "Наклон", E3: "Подъём таза", E4: "Выпрямление"};
 const ruleStyles = {"норма": "ok", "предупреждение": "warning", "ошибка": "error"};
 
@@ -30,6 +30,14 @@ const corrections = {
 };
 const pushupSetupLabels = {P7: "Кисти впереди плеч", P8: "Кисти позади плеч"};
 const exercises = {
+  situp: {name: "Пресс (подъёмы корпуса)",
+          labels: {S1: "Высота подъёма", S2: "Возврат вниз", S3: "Стопы", S4: "Положение таза"},
+          corrections: {S1: "Поднимайтесь выше.", S2: "Опускайтесь до конца.",
+                        S3: "Не отрывайте стопы.", S4: "Не отрывайте таз."},
+          cues: {BOTTOM: "Начните подъём корпуса", ASCENT: "Продолжайте подъём",
+                 DESCENT: "Плавно опуститесь на мат"},
+          setup: "Лягте боком к камере так, чтобы тело целиком было видно.",
+          view: "Плечи, таз и стопы должны быть видны сбоку."},
   squat: {name: "Приседания", labels: ruleLabels, corrections, cues,
           setup: "Встаньте боком в полный рост и стойте спокойно.",
           view: "Плечо, бедро, колено и лодыжка должны быть видны сбоку."},
@@ -45,7 +53,8 @@ const exercises = {
           view: "Плечи, локти, кисти и ноги должны быть видны сбоку."},
 };
 const correctionCodes = [
-  ...Object.keys(corrections), ...Object.keys(exercises.pushup.corrections), ...Object.keys(pushupSetupLabels),
+  ...Object.values(exercises).flatMap(exercise => Object.keys(exercise.corrections)),
+  ...Object.keys(pushupSetupLabels),
 ];
 let selectedExercise = "squat";
 const voiceToggle = $("voiceHints");
@@ -159,7 +168,7 @@ $("choices").onclick = (e) => {
   $("exercise").textContent = name + " ▾";
   $("exerciseName").firstChild.textContent = name + " ";
   $("countdownInstruction").textContent = selectedExercise === "squat" ? "Встаньте боком, как на контуре" : setup;
-  $("cue").textContent = selectedExercise === "pushup" ? setup : "Для начала тренировки нажмите «Старт»";
+  $("cue").textContent = selectedExercise === "squat" ? "Для начала тренировки нажмите «Старт»" : setup;
   $("reps").textContent = "0";
   $("timer").textContent = "00:00";
   visible("cameraError", false);
@@ -288,7 +297,7 @@ function openReport() {
   }
   visible("repTable", report.attempts.length > 0);
   visible("reportEmpty", report.attempts.length === 0);
-  renderReportCharts(report.attempts, report.exercise === "pushup" ? report.rule_names : undefined);
+  renderReportCharts(report.attempts, report.exercise === "squat" ? undefined : report.rule_names);
   if (!$("report").open) $("report").showModal();
 }
 
@@ -376,8 +385,8 @@ function showCorrection(message = "", severity = "") {
 function handleFrame(run, frame, capturedAt) {
   const exercise = exercises[run.exercise];
   run.frame = frame;
-  $("reps").textContent = frame.count;
   drawPose(run.frame);
+  $("reps").textContent = frame.count;
   if (!frame.ready) {
     drawAssessment(frame);
     run.correctionUntil = 0;
@@ -451,6 +460,7 @@ function handleFrame(run, frame, capturedAt) {
 async function processFrame(run) {
   if (active !== run || run.finishing || run.recalibration) return;
   const epoch = run.frameEpoch;
+  let nextDelay = 16;
   try {
     if (camera.readyState >= 2 && camera.currentTime !== run.videoTime) {
       run.videoTime = camera.currentTime;
@@ -467,8 +477,9 @@ async function processFrame(run) {
       run.pending = null;
       if (active !== run || run.finishing || epoch !== run.frameEpoch) return;
       handleFrame(run, frame, capturedAt);
+      if (run.exercise === "situp") nextDelay = 0;
     }
-    run.next = setTimeout(() => processFrame(run), 16);
+    run.next = setTimeout(() => processFrame(run), nextDelay);
   } catch (err) {
     finish(run, "Обработка остановлена. " + err.message);
   }
@@ -521,6 +532,20 @@ async function start() {
     drawPose(null);
     $("reps").textContent = "0";
     $("timer").textContent = "00:00";
+    if (run.exercise === "situp") {
+      run.countdownDone = true;
+      visible("skeleton", true);
+      drawAssessment({ready: false, calibration: 0, wrong_view: false});
+      visible("btnCalibrate", true);
+      $("btnCalibrate").disabled = false;
+      $("btnStop").textContent = "Завершить";
+      $("cue").textContent = exercise.setup;
+      run.clock = setInterval(() => {
+        if (run.started !== null) $("timer").textContent = formatTime(performance.now() - run.started);
+      }, 100);
+      processFrame(run);
+      return;
+    }
     $("countdownNum").textContent = "10";
     visible("countdown", true);
     const deadline = performance.now() + 10000;
