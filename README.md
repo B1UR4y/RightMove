@@ -56,13 +56,13 @@ Start-Web-Halpe26.bat
 
 При выборе **Пресс (подъёмы корпуса)** RightMove показывает скелет RTMPose-m Halpe-26, считает повторения и оценивает четыре ошибки техники. Начните с положения лёжа на спине с согнутыми коленями и дождитесь завершения калибровки. Признаки и пороги описаны в [SITUP_SPEC.md](SITUP_SPEC.md) и [SITUP_CALIBRATION.md](SITUP_CALIBRATION.md).
 
-Для этого режима нужны локальные веса RTMPose-m и YOLOX в `%USERPROFILE%\.cache\rtmlib\hub\checkpoints` и ONNX Runtime с CUDA. Для системного Python с PyTorch CUDA 13.0 выполните из папки проекта:
+После обновления проекта запустите установщик из папки приложения:
 
 ```cmd
-python -m pip install --pre --no-deps --target data\ort-cuda --index-url https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/ort-cuda-13-nightly/pypi/simple/ onnxruntime-gpu
+Install-Web.bat
 ```
 
-Перезапустите `Start-Web-Halpe26.bat`. Обе ONNX-модели прогреваются при первом запуске режима. YOLOX обновляет рамку человека примерно раз в 100 мс, а RTMPose оценивает позу на каждом обработанном кадре.
+Установщик использует рабочее окружение Python с CUDA, скачивает недостающие веса RTMPose-m и YOLOX в `%USERPROFILE%\.cache\rtmlib\hub\checkpoints` и при необходимости устанавливает ONNX Runtime GPU в `data\ort-cuda`. После проверки CUDA запустите `Start-Web-Halpe26.bat`. YOLOX обновляет рамку человека примерно раз в 100 мс, а RTMPose оценивает позу на каждом обработанном кадре.
 
 ## Проверка
 
